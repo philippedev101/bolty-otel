@@ -10,6 +10,7 @@ import           Test.Sandwich
 
 import qualified Data.Text                          as T
 
+import qualified Database.Bolty.Connection.Type    as BoltyError (Error(..))
 import qualified Database.Bolty.Logging            as Bolty
 import qualified Database.Bolty.Message.Response   as Bolty
 
@@ -178,6 +179,29 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
             , Bolty.qelParameters = H.empty
             , Bolty.qelClientTime = 0.4
             , Bolty.qelError      = toException (userError "syntax error")
+            }
+      liftIO $ instErrorLogger inst qel
+
+    it "instErrorLogger handles a Neo4j ResponseErrorFailure" $ do
+      inst <- liftIO mkInst
+      let qel = Bolty.QueryErrorLog
+            { Bolty.qelCypher     = "MATCH (n) RETURN n"
+            , Bolty.qelParameters = H.empty
+            , Bolty.qelClientTime = 1.2
+            , Bolty.qelError      = toException
+                (BoltyError.ResponseErrorFailure
+                   "Neo.ClientError.Statement.SyntaxError"
+                   "Invalid input 'x'")
+            }
+      liftIO $ instErrorLogger inst qel
+
+    it "instErrorLogger handles a TimeOut bolty error" $ do
+      inst <- liftIO mkInst
+      let qel = Bolty.QueryErrorLog
+            { Bolty.qelCypher     = "MATCH (n) RETURN n"
+            , Bolty.qelParameters = H.empty
+            , Bolty.qelClientTime = 30000.0
+            , Bolty.qelError      = toException (BoltyError.TimeOut "read")
             }
       liftIO $ instErrorLogger inst qel
 

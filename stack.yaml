@@ -4,7 +4,6 @@ packages:
 - .
 - ../bolty
 - ../packstream
-- ../bolty-streamly
 
 extra-deps:
 - validation-selective-0.2.0.0

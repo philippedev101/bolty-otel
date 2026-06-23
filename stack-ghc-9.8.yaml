@@ -4,12 +4,15 @@ packages:
 - .
 - ../bolty
 - ../packstream
-- ../bolty-streamly
 
 extra-deps:
 - validation-selective-0.2.0.0
 - persist-1.0.0.0
 - hs-opentelemetry-api-1.0.0.0
+- hs-opentelemetry-api-types-1.0.0.0
+- hs-opentelemetry-semantic-conventions-1.40.0.0
+- thread-utils-context-0.4.1.0
+- thread-utils-finalizers-0.1.1.0
 
 allow-newer: true
 allow-newer-deps:

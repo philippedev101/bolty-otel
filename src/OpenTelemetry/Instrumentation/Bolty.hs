@@ -26,12 +26,13 @@ module OpenTelemetry.Instrumentation.Bolty
   , Internal.defaultRowBuckets
   ) where
 
-import           Control.Exception            (displayException)
+import           Control.Exception            (SomeException, fromException)
 import           Data.Int                     (Int64)
 import           Data.Kind                    (Type)
 import qualified Data.Text                    as T
 import           Data.Word                    (Word64)
 
+import qualified Database.Bolty.Connection.Type as Bolty (Error(..))
 import qualified Database.Bolty.Logging       as Bolty
 import qualified Database.Bolty.Message.Response as Bolty
 import qualified Database.Bolty.Pool          as Pool
@@ -184,19 +185,46 @@ instQueryLogger inst Bolty.QueryLog{..} _meta = do
 -- exception class, and emits an error span carrying the redacted statement.
 instErrorLogger :: BoltyInstrumentation -> Bolty.QueryErrorLog -> IO ()
 instErrorLogger inst Bolty.QueryErrorLog{..} = do
-  let op         = Internal.leadingClause qelCypher
-      baseAttrs  = opAttrsExplicit op
-      errorClass = T.pack (take 64 (takeWhile (/= '\n') (displayException qelError)))
-      attrs      = addAttribute defaultAttributeLimits baseAttrs "db.error.type" errorClass
+  let op        = Internal.leadingClause qelCypher
+      baseAttrs = opAttrsExplicit op
+      errorType = classifyErrorType qelError
+      attrs     = addAttribute defaultAttributeLimits baseAttrs "db.error.type" errorType
   histogramRecord (biDurationHist inst) qelClientTime attrs
   counterAdd      (biErrorsCounter inst) 1 attrs
 
   ctx   <- Ctx.getContext
   span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
   setQuerySpanAttributes span_ op qelCypher
-  OTel.addAttribute span_ ("db.error.type" :: T.Text) errorClass
-  setStatus span_ (Error errorClass)
+  OTel.addAttribute span_ ("db.error.type" :: T.Text) errorType
+  setStatus span_ (Error errorType)
   endSpan span_ Nothing
+
+
+-- | Derive a cardinality-bounded @db.error.type@ label from the captured
+-- exception:
+--
+-- * For 'Bolty.ResponseErrorFailure' (the most common case — a Neo4j
+--   server-side error), the Neo error code (e.g.
+--   @\"Neo.ClientError.Statement.SyntaxError\"@). This is a finite
+--   vocabulary defined by Neo4j and ideal as a metric label.
+-- * For other 'Bolty.Error' constructors, the constructor name
+--   (@\"TimeOut\"@, @\"ResetFailed\"@, ...).
+-- * For exceptions outside the Bolty 'Bolty.Error' hierarchy (network IO
+--   etc.), the first word of @show@. Bounded to 80 chars defensively.
+--
+-- @displayException@ is intentionally not used: its first line tends to
+-- contain interpolated user data (parse errors quote the bad literal,
+-- IO errors include filenames), which would both blow up cardinality
+-- and undo the @db.statement@ redaction.
+classifyErrorType :: SomeException -> T.Text
+classifyErrorType exc =
+  case fromException exc :: Maybe Bolty.Error of
+    Just (Bolty.ResponseErrorFailure code _msg) -> code
+    Just other -> firstWord (show other)
+    Nothing    -> firstWord (show exc)
+  where
+    firstWord :: String -> T.Text
+    firstWord = T.pack . take 80 . takeWhile (\c -> c /= ' ' && c /= '\n')
 
 
 -- | SpanArguments shared between the success and error paths. Marks the

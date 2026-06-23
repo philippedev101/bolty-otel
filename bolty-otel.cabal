@@ -69,7 +69,7 @@ library
   build-depends:
       base >=4.18 && <5
     , base16-bytestring ==1.0.*
-    , bolty >=0.2.0.0 && <0.3
+    , bolty >=0.3.0.0 && <0.4
     , cryptohash-sha256 ==0.11.*
     , hs-opentelemetry-api ==1.0.*
     , text >=2.0 && <2.2
@@ -93,7 +93,7 @@ test-suite bolty-otel-test
       OverloadedStrings
       RecordWildCards
       StandaloneKindSignatures
-  ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-unused-imports -Wno-unused-packages
+  ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-unused-imports -Wno-unused-packages -Wno-x-partial
   build-depends:
       base >=4.18 && <5
     , bolty
