@@ -7,6 +7,8 @@ module OpenTelemetry.Instrumentation.Bolty.Internal
     leadingClause
   , normalize
   , fingerprint
+    -- * Exception classification
+  , classifyErrorType
     -- * Histogram bucket layouts
   , defaultLatencyBucketsMs
   , defaultRowBuckets
@@ -15,12 +17,15 @@ module OpenTelemetry.Instrumentation.Bolty.Internal
   , instrumentationLibraryVersion
   ) where
 
+import           Control.Exception        (SomeException, fromException)
 import qualified Crypto.Hash.SHA256       as SHA256
 import qualified Data.ByteString.Base16   as B16
 import           Data.Char                (isAlpha, isAlphaNum, isDigit, isSpace, toUpper)
 import           Data.Text                (Text)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as TE
+
+import qualified Database.Bolty.Connection.Type as Bolty (Error(..))
 
 
 -- | Pull the leading Cypher clause keyword out of a query and uppercase it.
@@ -127,6 +132,34 @@ normalize = collapseWhitespace . T.pack . scan False . T.unpack
     isNumeralRest c = isDigit c || c `elem` (".eE+-" :: String)
 
     collapseWhitespace = T.unwords . T.words
+
+
+-- | Derive a cardinality-bounded @db.error.type@ label from a captured
+-- exception. Splits into three cases:
+--
+-- * 'Bolty.ResponseErrorFailure': the Neo4j error code (e.g.
+--   @\"Neo.ClientError.Statement.SyntaxError\"@). Neo's code vocabulary is
+--   finite, so this is an ideal low-cardinality label.
+-- * Other 'Bolty.Error' constructors: the constructor name (@\"TimeOut\"@,
+--   @\"ResetFailed\"@, ...).
+-- * Anything else (network IO, parse errors raised outside Bolty's
+--   'Bolty.Error' hierarchy): the first whitespace-delimited token of
+--   @show@. Defensively capped at 80 characters.
+--
+-- @displayException@ is intentionally avoided: its first line tends to
+-- carry interpolated user data (parse errors quote the bad literal, IO
+-- errors include filenames), which would simultaneously blow up the
+-- label cardinality and re-leak data that the @db.statement@ redaction
+-- had just stripped.
+classifyErrorType :: SomeException -> Text
+classifyErrorType exc =
+  case fromException exc :: Maybe Bolty.Error of
+    Just (Bolty.ResponseErrorFailure code _msg) -> code
+    Just other -> firstToken (show other)
+    Nothing    -> firstToken (show exc)
+  where
+    firstToken :: String -> Text
+    firstToken = T.pack . take 80 . takeWhile (\c -> c /= ' ' && c /= '\n')
 
 
 -- | Stable 12-character SHA-256 fingerprint of the normalized query. Used

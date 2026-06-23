@@ -1,6 +1,6 @@
 module Main (main) where
 
-import           Control.Exception                  (toException, evaluate)
+import           Control.Exception                  (ErrorCall(..), toException, evaluate)
 import           Control.Monad                      (forM_)
 import           Control.Monad.IO.Class             (liftIO)
 import qualified Data.HashMap.Lazy                  as H
@@ -75,6 +75,45 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
     it "tolerates escapes inside string literals" $
       Internal.normalize "RETURN 'hello\\'world'"
         `shouldBe` "RETURN ?"
+
+
+  describe "classifyErrorType" $ do
+    it "returns the Neo4j error code for ResponseErrorFailure (NOT the message)" $
+      Internal.classifyErrorType
+        (toException
+          (BoltyError.ResponseErrorFailure
+             "Neo.ClientError.Statement.SyntaxError"
+             "Invalid input 'alice' near line 1, column 14"))
+        `shouldBe` "Neo.ClientError.Statement.SyntaxError"
+
+    it "does NOT leak the human-readable message (data-leak guard)" $ do
+      let typ = Internal.classifyErrorType
+                  (toException
+                    (BoltyError.ResponseErrorFailure
+                       "Neo.ClientError.Statement.SyntaxError"
+                       "user secret token: 12345"))
+      T.isInfixOf "secret" typ `shouldBe` False
+      T.isInfixOf "12345" typ `shouldBe` False
+
+    it "returns the constructor name for non-FAILURE bolty errors" $ do
+      Internal.classifyErrorType (toException (BoltyError.TimeOut "read"))
+        `shouldBe` "TimeOut"
+      Internal.classifyErrorType (toException BoltyError.ResetFailed)
+        `shouldBe` "ResetFailed"
+      Internal.classifyErrorType (toException BoltyError.AuthentificationFailed)
+        `shouldBe` "AuthentificationFailed"
+      Internal.classifyErrorType (toException BoltyError.ResponseErrorIgnored)
+        `shouldBe` "ResponseErrorIgnored"
+
+    it "returns the first show-token for non-bolty exceptions" $
+      Internal.classifyErrorType (toException (userError "boom"))
+        `shouldBe` "user"
+
+    it "caps at 80 characters defensively" $ do
+      -- An ErrorCall whose show is much longer than 80 chars: typ stays bounded.
+      let typ = Internal.classifyErrorType
+                  (toException (ErrorCall (replicate 200 'X')))
+      (T.length typ <= 80) `shouldBe` True
 
 
   describe "fingerprint" $ do
