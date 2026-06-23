@@ -24,10 +24,17 @@ and this project adheres to the
   `poolEventLogger` seam. Increments a new
   `db.client.connection.events` counter labelled by event type
   (`connect_failed` / `validation_failed` / `lifetime_recycle` /
-  `retries_exhausted`).
+  `retries_exhausted`) plus `db.system="neo4j"` for consistency
+  with the other instruments.
 - `withQuerySpan` bracketing variant for real-timing spans.
   Constructs a Client-kind span whose on-the-wire duration matches
   the query's wall-clock cost (instead of the zero-duration
   post-hoc span emitted by `instQueryLogger`). Pair with
   `BoltyInstrumentationOptions { bioEmitCallbackSpans = False }`
   via `newBoltyInstrumentationWith` to avoid double-spanning.
+  Implemented as a manual `createSpan` / `try` / `endSpan` bracket
+  rather than `inSpan'` — the latter's built-in error path calls
+  `setStatus s (Error (displayException e))`, which would both
+  overwrite the Neo4j-code-aware status from
+  `classifyErrorType` and re-leak unredacted user data the
+  `db.statement` redaction had just stripped.
