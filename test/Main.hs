@@ -1,0 +1,144 @@
+module Main (main) where
+
+import           Control.Exception                  (toException, evaluate)
+import           Control.Monad                      (forM_)
+import           Control.Monad.IO.Class             (liftIO)
+import qualified Data.HashMap.Lazy                  as H
+import qualified Data.Vector                       as V
+
+import           Test.Sandwich
+
+import qualified Database.Bolty.Logging            as Bolty
+import qualified Database.Bolty.Message.Response   as Bolty
+
+import           OpenTelemetry.Metric.Core         (noopMeterProvider)
+import           OpenTelemetry.Trace.Core           (createTracerProvider,
+                                                    emptyTracerProviderOptions)
+
+import           OpenTelemetry.Instrumentation.Bolty (BoltyInstrumentation,
+                                                     instErrorLogger, instQueryLogger,
+                                                     newBoltyInstrumentation)
+import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
+
+
+main :: IO ()
+main = runSandwichWithCommandLineArgs defaultOptions $ do
+
+  describe "leadingClause classifier" $ do
+    it "extracts MATCH from a typical read query" $
+      Internal.leadingClause "MATCH (n:User) RETURN n" `shouldBe` "MATCH"
+
+    it "uppercases the keyword" $
+      Internal.leadingClause "match (n) return n" `shouldBe` "MATCH"
+
+    it "tolerates leading whitespace" $
+      Internal.leadingClause "   CREATE (n)" `shouldBe` "CREATE"
+
+    it "tolerates leading newlines" $
+      Internal.leadingClause "\n\nMERGE (n)" `shouldBe` "MERGE"
+
+    it "drops everything after the first word" $
+      Internal.leadingClause "RETURN 1 AS x" `shouldBe` "RETURN"
+
+    it "folds DETACH DELETE to DETACH" $
+      Internal.leadingClause "DETACH DELETE n" `shouldBe` "DETACH"
+
+    it "labels empty string as unknown" $
+      Internal.leadingClause "" `shouldBe` "unknown"
+
+    it "labels whitespace-only as unknown" $
+      Internal.leadingClause "   \n\t  " `shouldBe` "unknown"
+
+    it "labels leading non-alpha as unknown (comment, number)" $ do
+      Internal.leadingClause "// hello\nMATCH n" `shouldBe` "unknown"
+      Internal.leadingClause "42 RETURN" `shouldBe` "unknown"
+
+    it "stops at the first non-alpha character" $
+      Internal.leadingClause "RETURN1" `shouldBe` "RETURN"
+
+
+  describe "bucket layouts" $ do
+    it "latency buckets are strictly increasing" $
+      all (uncurry (<)) (pairs Internal.defaultLatencyBucketsMs) `shouldBe` True
+
+    it "latency buckets start below 1ms (so sub-millisecond reads bin correctly)" $
+      (head Internal.defaultLatencyBucketsMs < 1) `shouldBe` True
+
+    it "row buckets are strictly increasing" $
+      all (uncurry (<)) (pairs Internal.defaultRowBuckets) `shouldBe` True
+
+    it "row buckets start at 0" $
+      head Internal.defaultRowBuckets `shouldBe` 0
+
+
+  describe "BoltyInstrumentation smoke" $ do
+    let mkInst :: IO BoltyInstrumentation
+        mkInst = do
+          tp <- createTracerProvider [] emptyTracerProviderOptions
+          newBoltyInstrumentation tp noopMeterProvider
+
+    it "newBoltyInstrumentation constructs against a noop pair" $ do
+      _ <- liftIO mkInst
+      pure ()
+
+    it "instQueryLogger records all four success-path histograms without throwing" $ do
+      inst <- liftIO mkInst
+      let ql = Bolty.QueryLog
+            { Bolty.qlCypher      = "MATCH (n) RETURN n"
+            , Bolty.qlParameters  = H.empty
+            , Bolty.qlRowCount    = 42
+            , Bolty.qlServerFirst = 3
+            , Bolty.qlServerLast  = 17
+            , Bolty.qlClientTime  = 24.5
+            }
+      liftIO $ instQueryLogger inst ql dummyMeta
+
+    it "instErrorLogger records error counter without throwing" $ do
+      inst <- liftIO mkInst
+      let qel = Bolty.QueryErrorLog
+            { Bolty.qelCypher     = "CREATE BAD SYNTAX"
+            , Bolty.qelParameters = H.empty
+            , Bolty.qelClientTime = 0.4
+            , Bolty.qelError      = toException (userError "syntax error")
+            }
+      liftIO $ instErrorLogger inst qel
+
+    it "instQueryLogger handles every Bolt leading clause we care about" $ do
+      inst <- liftIO mkInst
+      forM_ ["MATCH", "CREATE", "MERGE", "DELETE", "DETACH DELETE n",
+             "SET n.x = 1", "REMOVE n.x", "RETURN 1",
+             "CALL db.labels()", "LOAD CSV FROM 'x'", "WITH n",
+             "SHOW INDEXES", ""] $ \cypher -> do
+        let ql = Bolty.QueryLog
+              { Bolty.qlCypher      = cypher
+              , Bolty.qlParameters  = H.empty
+              , Bolty.qlRowCount    = 1
+              , Bolty.qlServerFirst = 1
+              , Bolty.qlServerLast  = 2
+              , Bolty.qlClientTime  = 3.0
+              }
+        liftIO $ instQueryLogger inst ql dummyMeta
+
+
+-- | Tiny default 'QueryMeta' used by the smoke tests. The instrumentation
+-- only reads success histograms from the 'QueryLog' so the meta fields can
+-- all be defaulted.
+dummyMeta :: Bolty.QueryMeta
+dummyMeta = Bolty.QueryMeta
+  { Bolty.bookmark            = Nothing
+  , Bolty.t_last              = 0
+  , Bolty.type_               = "r"
+  , Bolty.stats               = Nothing
+  , Bolty.parsedStats         = Nothing
+  , Bolty.plan                = Nothing
+  , Bolty.profile             = Nothing
+  , Bolty.notifications       = Nothing
+  , Bolty.parsedNotifications = V.empty
+  , Bolty.parsedPlan          = Nothing
+  , Bolty.parsedProfile       = Nothing
+  , Bolty.db                  = "neo4j"
+  }
+
+-- | Adjacent-element pairs of a list.
+pairs :: [a] -> [(a, a)]
+pairs xs = zip xs (drop 1 xs)
