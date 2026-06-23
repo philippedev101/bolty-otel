@@ -3,7 +3,7 @@ module Main (main) where
 import           Control.Exception                  (ErrorCall(..), SomeException, throwIO, toException, try, evaluate)
 import           Control.Monad                      (forM_)
 import           Control.Monad.IO.Class             (liftIO)
-import           Data.IORef                         (modifyIORef, newIORef, readIORef)
+import           Data.IORef                         (modifyIORef, newIORef, readIORef, writeIORef)
 import qualified Data.HashMap.Lazy                  as H
 import qualified Data.Vector                       as V
 
@@ -15,6 +15,8 @@ import qualified Database.Bolty.Connection.Type    as BoltyError (Error(..))
 import qualified Database.Bolty.Logging            as Bolty
 import qualified Database.Bolty.Message.Response   as Bolty
 
+import qualified OpenTelemetry.Context             as OTelCtx
+import qualified OpenTelemetry.Context.ThreadLocal as Ctx
 import           OpenTelemetry.Metric.Core         (noopMeterProvider)
 import           OpenTelemetry.Trace.Core           (createTracerProvider,
                                                     emptyTracerProviderOptions)
@@ -339,6 +341,37 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
       forM_ ["MATCH", "CREATE n", "MERGE", "DELETE n", "CALL", ""] $ \cypher ->
         liftIO $ withQuerySpan inst cypher (pure ())
 
+    it "attaches the new span to the ambient context for the duration of the action" $ do
+      inst <- liftIO mkInst
+      -- Before withQuerySpan, no span is on the ambient context.
+      ctxBefore <- liftIO Ctx.getContext
+      expectNoAmbientSpan "before withQuerySpan" ctxBefore
+      -- Inside the action, the freshly-created span should be the current
+      -- one (so child operations parent under it).
+      spanPresent <- liftIO $ newIORef False
+      liftIO $ withQuerySpan inst "MATCH (n) RETURN n" $ do
+        ctxInside <- Ctx.getContext
+        case OTelCtx.lookupSpan ctxInside of
+          Just _  -> writeIORef spanPresent True
+          Nothing -> pure ()
+      hadSpan <- liftIO $ readIORef spanPresent
+      hadSpan `shouldBe` True
+      -- After the action returns, the context is detached again — same
+      -- pre-existing parent (or no span) is restored.
+      ctxAfter <- liftIO Ctx.getContext
+      expectNoAmbientSpan "after withQuerySpan" ctxAfter
+
+    it "still detaches the context when the action throws" $ do
+      inst <- liftIO mkInst
+      ctxBefore <- liftIO Ctx.getContext
+      expectNoAmbientSpan "before failing withQuerySpan" ctxBefore
+      _ <- liftIO $ try @SomeException $
+        withQuerySpan inst "MATCH (n) RETURN n" (throwIO (userError "boom"))
+      -- bracket cleanup runs even on exception, so the context is back
+      -- to its pre-call state.
+      ctxAfter <- liftIO Ctx.getContext
+      expectNoAmbientSpan "after failing withQuerySpan" ctxAfter
+
 
 -- | Tiny default 'QueryMeta' used by the smoke tests. The instrumentation
 -- only reads success histograms from the 'QueryLog' so the meta fields can
@@ -362,3 +395,13 @@ dummyMeta = Bolty.QueryMeta
 -- | Adjacent-element pairs of a list.
 pairs :: [a] -> [(a, a)]
 pairs xs = zip xs (drop 1 xs)
+
+-- | Assert no span is currently attached to the supplied context.
+-- Avoids 'shouldBe' on 'Maybe Span' because 'Span' has no 'Eq' instance.
+expectNoAmbientSpan
+  :: String -> OTelCtx.Context -> ExampleT context IO ()
+expectNoAmbientSpan label ctx =
+  case OTelCtx.lookupSpan ctx of
+    Nothing -> pure ()
+    Just _  -> expectationFailure
+      ("Expected no span on the ambient context " <> label)
