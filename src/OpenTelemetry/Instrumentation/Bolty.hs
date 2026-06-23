@@ -20,6 +20,8 @@ module OpenTelemetry.Instrumentation.Bolty
   , registerPoolMetrics
     -- * Re-exports for convenience
   , Internal.leadingClause
+  , Internal.normalize
+  , Internal.fingerprint
   , Internal.defaultLatencyBucketsMs
   , Internal.defaultRowBuckets
   ) where
@@ -36,14 +38,19 @@ import qualified Database.Bolty.Pool          as Pool
 
 import           OpenTelemetry.Attributes        (Attributes, addAttribute, defaultAttributeLimits,
                                                   emptyAttributes)
+import qualified OpenTelemetry.Context.ThreadLocal as Ctx
 import           OpenTelemetry.Metric.Core      (AdvisoryParameters(..), Counter(..),
                                                   Histogram(..),
                                                   Meter(..), MeterProvider, ObservableCounter(..),
                                                   ObservableGauge(..), ObservableResult(..),
                                                   defaultAdvisoryParameters, getMeter)
-import           OpenTelemetry.Trace.Core         (InstrumentationLibrary(..), Tracer,
+import           OpenTelemetry.Trace.Core         (InstrumentationLibrary(..),
+                                                  SpanArguments(..), SpanKind(..),
+                                                  SpanStatus(..), Tracer,
                                                   TracerProvider,
-                                                  getTracer, tracerOptions)
+                                                  createSpan, defaultSpanArguments, endSpan,
+                                                  getTracer, setStatus, tracerOptions)
+import qualified OpenTelemetry.Trace.Core as OTel
 
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 
@@ -145,27 +152,68 @@ newBoltyInstrumentation tp mp = do
 
 
 -- | Callback for 'Database.Bolty.Connection.Type.Config'\'s @queryLogger@.
--- Records the four success-path histograms with the leading-clause label.
+-- Records the four success-path histograms with the leading-clause label,
+-- and emits a span nested under the ambient trace context carrying the
+-- redacted statement and stable query fingerprint.
+--
+-- The span is created at callback time, so its on-the-wire start/end
+-- timestamps both reflect the post-query moment. Per-query latency lives
+-- in the duration histogram; the span is for in-trace context and the
+-- redacted statement attribute, not waterfall timing. Hosts that need
+-- proper waterfall spans should bracket the query with their own
+-- 'inSpan' in app code.
 instQueryLogger :: BoltyInstrumentation -> Bolty.QueryLog -> Bolty.QueryMeta -> IO ()
 instQueryLogger inst Bolty.QueryLog{..} _meta = do
-  let attrs = opAttrs qlCypher
+  let op    = Internal.leadingClause qlCypher
+      attrs = opAttrsExplicit op
   histogramRecord (biDurationHist inst)    qlClientTime                     attrs
   histogramRecord (biServerFirstHist inst) (fromIntegral qlServerFirst)     attrs
   histogramRecord (biServerLastHist inst)  (fromIntegral qlServerLast)      attrs
   histogramRecord (biRowsHist inst)        (fromIntegral qlRowCount)        attrs
 
+  ctx  <- Ctx.getContext
+  span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
+  setQuerySpanAttributes span_ op qlCypher
+  OTel.addAttribute span_ ("db.neo4j.rows" :: T.Text) (fromIntegral qlRowCount :: Int64)
+  endSpan span_ Nothing
+
 
 -- | Callback for 'Database.Bolty.Connection.Type.Config'\'s @queryErrorLogger@.
--- Records the duration histogram (so error and success latency series stay
--- comparable), increments the error counter labelled by exception class,
--- and (in a later phase) marks an error span.
+-- Records the duration histogram (so error and success latency stay
+-- comparable per @db.operation@), increments the error counter labelled by
+-- exception class, and emits an error span carrying the redacted statement.
 instErrorLogger :: BoltyInstrumentation -> Bolty.QueryErrorLog -> IO ()
 instErrorLogger inst Bolty.QueryErrorLog{..} = do
-  let baseAttrs  = opAttrs qelCypher
+  let op         = Internal.leadingClause qelCypher
+      baseAttrs  = opAttrsExplicit op
       errorClass = T.pack (take 64 (takeWhile (/= '\n') (displayException qelError)))
       attrs      = addAttribute defaultAttributeLimits baseAttrs "db.error.type" errorClass
   histogramRecord (biDurationHist inst) qelClientTime attrs
   counterAdd      (biErrorsCounter inst) 1 attrs
+
+  ctx   <- Ctx.getContext
+  span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
+  setQuerySpanAttributes span_ op qelCypher
+  OTel.addAttribute span_ ("db.error.type" :: T.Text) errorClass
+  setStatus span_ (Error errorClass)
+  endSpan span_ Nothing
+
+
+-- | SpanArguments shared between the success and error paths. Marks the
+-- span as @Client@-kind (semantic-conventions correct for a driver) and
+-- leaves attribute-population to the per-call site.
+clientSpanArgs :: SpanArguments
+clientSpanArgs = defaultSpanArguments { kind = Client }
+
+
+-- | Set the canonical @db.*@ attribute bundle on a query span: system,
+-- operation, redacted statement, fingerprint, and parameter-keys snapshot.
+setQuerySpanAttributes :: OTel.Span -> T.Text -> T.Text -> IO ()
+setQuerySpanAttributes sp op cypher = do
+  OTel.addAttribute sp ("db.system" :: T.Text)            ("neo4j" :: T.Text)
+  OTel.addAttribute sp ("db.operation" :: T.Text)         op
+  OTel.addAttribute sp ("db.statement" :: T.Text)         (Internal.normalize cypher)
+  OTel.addAttribute sp ("db.query.fingerprint" :: T.Text) (Internal.fingerprint cypher)
 
 
 -- | Wire the three pool observable instruments to a live 'Pool.BoltPool'.
@@ -187,13 +235,14 @@ registerPoolMetrics inst pool = do
   pure ()
 
 
--- | Build the canonical attribute set carried by every metric this package
--- records: @db.system=neo4j@ and @db.operation=<leading clause>@.
-opAttrs :: T.Text -> Attributes
-opAttrs cypher =
+-- | Build the canonical metric-attribute set: @db.system=neo4j@ and
+-- @db.operation=<leading clause>@. Variant taking the already-computed
+-- operation label so the leading-clause regex runs once per callback.
+opAttrsExplicit :: T.Text -> Attributes
+opAttrsExplicit op =
   addAttribute defaultAttributeLimits
     (addAttribute defaultAttributeLimits emptyAttributes "db.system" ("neo4j" :: T.Text))
-    "db.operation" (Internal.leadingClause cypher)
+    "db.operation" op
 
 
 -- | Clamp wait-time conversion at the Int64 max — the pool counter is

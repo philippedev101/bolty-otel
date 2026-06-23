@@ -8,6 +8,8 @@ import qualified Data.Vector                       as V
 
 import           Test.Sandwich
 
+import qualified Data.Text                          as T
+
 import qualified Database.Bolty.Logging            as Bolty
 import qualified Database.Bolty.Message.Response   as Bolty
 
@@ -23,6 +25,82 @@ import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
+
+  describe "normalize" $ do
+    it "redacts a single-quoted string literal" $
+      Internal.normalize "MATCH (n {name: 'alice'}) RETURN n"
+        `shouldBe` "MATCH (n {name: ?}) RETURN n"
+
+    it "redacts a double-quoted string literal" $
+      Internal.normalize "MATCH (n {name: \"alice\"}) RETURN n"
+        `shouldBe` "MATCH (n {name: ?}) RETURN n"
+
+    it "redacts an integer literal" $
+      Internal.normalize "MATCH (n {age: 25}) RETURN n"
+        `shouldBe` "MATCH (n {age: ?}) RETURN n"
+
+    it "redacts a decimal literal" $
+      Internal.normalize "MATCH (n {ratio: 3.14}) RETURN n"
+        `shouldBe` "MATCH (n {ratio: ?}) RETURN n"
+
+    it "preserves $paramName slots" $
+      Internal.normalize "MATCH (n) WHERE n.id = $userId RETURN n"
+        `shouldBe` "MATCH (n) WHERE n.id = $userId RETURN n"
+
+    it "does not mangle digits embedded in identifiers" $
+      Internal.normalize "MATCH (n1) RETURN n1.x42"
+        `shouldBe` "MATCH (n1) RETURN n1.x42"
+
+    it "collapses whitespace runs to a single space" $
+      Internal.normalize "MATCH    (n)\n\tRETURN\n  n"
+        `shouldBe` "MATCH (n) RETURN n"
+
+    it "trims leading and trailing whitespace" $
+      Internal.normalize "   MATCH (n) RETURN n   "
+        `shouldBe` "MATCH (n) RETURN n"
+
+    it "is idempotent" $ do
+      let q = "MATCH (n:User {age: 25}) RETURN n"
+      Internal.normalize (Internal.normalize q) `shouldBe` Internal.normalize q
+
+    it "produces the same template for queries differing only in literal values" $
+      Internal.normalize "MATCH (n {age: 25}) RETURN n"
+        `shouldBe` Internal.normalize "MATCH (n {age: 42}) RETURN n"
+
+    it "produces different templates for queries that differ structurally" $
+      (Internal.normalize "MATCH (n) RETURN n" /=
+       Internal.normalize "MATCH (n) RETURN n.name") `shouldBe` True
+
+    it "tolerates escapes inside string literals" $
+      Internal.normalize "RETURN 'hello\\'world'"
+        `shouldBe` "RETURN ?"
+
+
+  describe "fingerprint" $ do
+    it "is exactly 12 hex characters" $ do
+      let fp = Internal.fingerprint "MATCH (n) RETURN n"
+      T.length fp `shouldBe` 12
+
+    it "uses only lowercase hex characters" $ do
+      let fp  = Internal.fingerprint "MATCH (n) RETURN n"
+          ok  = T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) fp
+      ok `shouldBe` True
+
+    it "is identical for identical normalized queries" $
+      Internal.fingerprint "MATCH   (n) RETURN n"
+        `shouldBe` Internal.fingerprint "MATCH (n)\n  RETURN n"
+
+    it "collapses queries differing only in literal values" $
+      Internal.fingerprint "MATCH (n {age: 25}) RETURN n"
+        `shouldBe` Internal.fingerprint "MATCH (n {age: 42}) RETURN n"
+
+    it "differs for structurally distinct queries" $
+      (Internal.fingerprint "MATCH (n) RETURN n" /=
+       Internal.fingerprint "MATCH (n) RETURN n.name") `shouldBe` True
+
+    it "is stable for the empty string (regression guard)" $
+      Internal.fingerprint "" `shouldBe` Internal.fingerprint ""
+
 
   describe "leadingClause classifier" $ do
     it "extracts MATCH from a typical read query" $
