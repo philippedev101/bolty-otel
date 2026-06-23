@@ -32,7 +32,7 @@ module OpenTelemetry.Instrumentation.Bolty
   , Internal.defaultRowBuckets
   ) where
 
-import           Control.Exception            (SomeException, throwIO, try)
+import           Control.Exception            (SomeException, bracket, throwIO, try)
 import           Control.Monad                (when)
 import           Data.Int                     (Int64)
 import           Data.Kind                    (Type)
@@ -45,6 +45,7 @@ import qualified Database.Bolty.Pool          as Pool
 
 import           OpenTelemetry.Attributes        (Attributes, addAttribute, defaultAttributeLimits,
                                                   emptyAttributes)
+import qualified OpenTelemetry.Context             as OTelCtx
 import qualified OpenTelemetry.Context.ThreadLocal as Ctx
 import           OpenTelemetry.Metric.Core      (AdvisoryParameters(..), Counter(..),
                                                   Histogram(..),
@@ -56,7 +57,7 @@ import           OpenTelemetry.Trace.Core         (InstrumentationLibrary(..),
                                                   SpanStatus(..), Tracer,
                                                   TracerProvider,
                                                   createSpan, defaultSpanArguments, endSpan,
-                                                  getTracer, inSpan', setStatus,
+                                                  getTracer, setStatus,
                                                   tracerOptions)
 import qualified OpenTelemetry.Trace.Core as OTel
 
@@ -287,7 +288,10 @@ instPoolEventLogger inst ev = do
         Pool.PoolValidationFailed  -> "validation_failed"
         Pool.PoolLifetimeRecycle   -> "lifetime_recycle"
         Pool.PoolRetriesExhausted  -> "retries_exhausted"
-      attrs = addAttribute defaultAttributeLimits emptyAttributes "event" typ
+      attrs = addAttribute defaultAttributeLimits
+                (addAttribute defaultAttributeLimits emptyAttributes
+                   "db.system" ("neo4j" :: T.Text))
+                "event" typ
   counterAdd (biConnEventsCounter inst) 1 attrs
 
 
@@ -316,16 +320,34 @@ withQuerySpan
   -> IO a
 withQuerySpan inst cypher action = do
   let op = Internal.leadingClause cypher
-  inSpan' (biTracer inst) op clientSpanArgs $ \sp -> do
-    setQuerySpanAttributes sp op cypher
-    result <- try @SomeException action
-    case result of
-      Right v  -> pure v
-      Left exc -> do
-        let errType = Internal.classifyErrorType exc
-        OTel.addAttribute sp ("db.error.type" :: T.Text) errType
-        setStatus sp (Error errType)
-        throwIO exc
+  ctx <- Ctx.getContext
+  bracket
+    (do
+      sp <- createSpan (biTracer inst) ctx op clientSpanArgs
+      setQuerySpanAttributes sp op cypher
+      -- Push the new span onto the ambient context so child spans
+      -- (e.g. a subsequent withQuerySpan, or any inSpan in user code)
+      -- nest under it for the duration of the action.
+      token <- Ctx.attachContext (OTelCtx.insertSpan sp ctx)
+      pure (sp, token))
+    (\(sp, token) -> do
+      Ctx.detachContext token
+      endSpan sp Nothing)
+    (\(sp, _) -> do
+      result <- try @SomeException action
+      case result of
+        Right v  -> pure v
+        Left exc -> do
+          -- Set the Neo4j-code-aware error attribute and status BEFORE
+          -- rethrow. We use a manual bracket (not @inSpan'@) precisely
+          -- because @inSpan'@ would clobber this status with a generic
+          -- @Error (displayException exc)@ that both loses the Neo
+          -- error-code categorization AND re-leaks user data the
+          -- @db.statement@ redaction was supposed to strip.
+          let errType = Internal.classifyErrorType exc
+          OTel.addAttribute sp ("db.error.type" :: T.Text) errType
+          setStatus sp (Error errType)
+          throwIO exc)
 
 
 -- | Wire the three pool observable instruments to a live 'Pool.BoltPool'.
