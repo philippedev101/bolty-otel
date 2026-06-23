@@ -1,8 +1,9 @@
 module Main (main) where
 
-import           Control.Exception                  (ErrorCall(..), toException, evaluate)
+import           Control.Exception                  (ErrorCall(..), SomeException, throwIO, toException, try, evaluate)
 import           Control.Monad                      (forM_)
 import           Control.Monad.IO.Class             (liftIO)
+import           Data.IORef                         (modifyIORef, newIORef, readIORef)
 import qualified Data.HashMap.Lazy                  as H
 import qualified Data.Vector                       as V
 
@@ -18,9 +19,16 @@ import           OpenTelemetry.Metric.Core         (noopMeterProvider)
 import           OpenTelemetry.Trace.Core           (createTracerProvider,
                                                     emptyTracerProviderOptions)
 
+import qualified Database.Bolty.Pool               as Pool
+
 import           OpenTelemetry.Instrumentation.Bolty (BoltyInstrumentation,
-                                                     instErrorLogger, instQueryLogger,
-                                                     newBoltyInstrumentation)
+                                                     BoltyInstrumentationOptions(..),
+                                                     defaultBoltyInstrumentationOptions,
+                                                     instErrorLogger, instPoolEventLogger,
+                                                     instQueryLogger,
+                                                     newBoltyInstrumentation,
+                                                     newBoltyInstrumentationWith,
+                                                     withQuerySpan)
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 
 
@@ -259,6 +267,77 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
               , Bolty.qlClientTime  = 3.0
               }
         liftIO $ instQueryLogger inst ql dummyMeta
+
+
+  describe "instPoolEventLogger" $ do
+    let mkInst :: IO BoltyInstrumentation
+        mkInst = do
+          tp <- createTracerProvider [] emptyTracerProviderOptions
+          newBoltyInstrumentation tp noopMeterProvider
+
+    it "records all four PoolEvent variants without throwing" $ do
+      inst <- liftIO mkInst
+      liftIO $ instPoolEventLogger inst Pool.PoolLifetimeRecycle
+      liftIO $ instPoolEventLogger inst Pool.PoolValidationFailed
+      liftIO $ instPoolEventLogger inst Pool.PoolRetriesExhausted
+      liftIO $ instPoolEventLogger inst
+        (Pool.PoolConnectFailed (toException (userError "TCP refused")))
+
+
+  describe "BoltyInstrumentationOptions" $ do
+    it "defaults preserve the 0.1.0.0 behaviour (bioEmitCallbackSpans = True)" $
+      bioEmitCallbackSpans defaultBoltyInstrumentationOptions `shouldBe` True
+
+    it "newBoltyInstrumentationWith respects bioEmitCallbackSpans = False" $ do
+      inst <- liftIO $ do
+        tp <- createTracerProvider [] emptyTracerProviderOptions
+        newBoltyInstrumentationWith
+          defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+          tp noopMeterProvider
+      -- Fire the success callback and the error callback; neither should
+      -- throw, and (per the design) they should emit no callback span.
+      -- Verifying the "no span" claim requires an SDK-level assertion;
+      -- here we just confirm the wiring compiles and runs.
+      let ql = Bolty.QueryLog "MATCH (n) RETURN n" H.empty 0 0 0 0
+      liftIO $ instQueryLogger inst ql dummyMeta
+      let qel = Bolty.QueryErrorLog "X" H.empty 0 (toException (userError "x"))
+      liftIO $ instErrorLogger inst qel
+
+
+  describe "withQuerySpan" $ do
+    let mkInst :: IO BoltyInstrumentation
+        mkInst = do
+          tp <- createTracerProvider [] emptyTracerProviderOptions
+          newBoltyInstrumentationWith
+            defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+            tp noopMeterProvider
+
+    it "passes the action's value through when it succeeds" $ do
+      inst <- liftIO mkInst
+      r <- liftIO $ withQuerySpan inst "MATCH (n) RETURN n" (pure (123 :: Int))
+      r `shouldBe` 123
+
+    it "runs the action exactly once" $ do
+      inst <- liftIO mkInst
+      ref <- liftIO $ newIORef (0 :: Int)
+      _ <- liftIO $ withQuerySpan inst "RETURN 1"
+        (modifyIORef ref succ >> pure ())
+      n <- liftIO $ readIORef ref
+      n `shouldBe` 1
+
+    it "rethrows the inner exception after closing the span" $ do
+      inst <- liftIO mkInst
+      caught <- liftIO $ try @SomeException $
+        withQuerySpan inst "MATCH (n) RETURN n"
+          (throwIO (userError "boom"))
+      case caught of
+        Left e  -> show e `shouldBe` "user error (boom)"
+        Right _ -> expectationFailure "Expected withQuerySpan to rethrow"
+
+    it "handles cypher of every leading-clause shape" $ do
+      inst <- liftIO mkInst
+      forM_ ["MATCH", "CREATE n", "MERGE", "DELETE n", "CALL", ""] $ \cypher ->
+        liftIO $ withQuerySpan inst cypher (pure ())
 
 
 -- | Tiny default 'QueryMeta' used by the smoke tests. The instrumentation

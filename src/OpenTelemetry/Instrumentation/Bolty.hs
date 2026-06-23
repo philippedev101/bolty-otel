@@ -12,12 +12,18 @@
 module OpenTelemetry.Instrumentation.Bolty
   ( -- * Constructing the instrumentation
     BoltyInstrumentation
+  , BoltyInstrumentationOptions(..)
+  , defaultBoltyInstrumentationOptions
   , newBoltyInstrumentation
+  , newBoltyInstrumentationWith
     -- * Callbacks for the driver's logging seams
   , instQueryLogger
   , instErrorLogger
+  , instPoolEventLogger
     -- * Pool observable instruments
   , registerPoolMetrics
+    -- * Span-bracketing variant for proper waterfall timing
+  , withQuerySpan
     -- * Re-exports for convenience
   , Internal.leadingClause
   , Internal.normalize
@@ -26,6 +32,8 @@ module OpenTelemetry.Instrumentation.Bolty
   , Internal.defaultRowBuckets
   ) where
 
+import           Control.Exception            (SomeException, throwIO, try)
+import           Control.Monad                (when)
 import           Data.Int                     (Int64)
 import           Data.Kind                    (Type)
 import qualified Data.Text                    as T
@@ -48,7 +56,8 @@ import           OpenTelemetry.Trace.Core         (InstrumentationLibrary(..),
                                                   SpanStatus(..), Tracer,
                                                   TracerProvider,
                                                   createSpan, defaultSpanArguments, endSpan,
-                                                  getTracer, setStatus, tracerOptions)
+                                                  getTracer, inSpan', setStatus,
+                                                  tracerOptions)
 import qualified OpenTelemetry.Trace.Core as OTel
 
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
@@ -58,16 +67,44 @@ import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 -- Opaque to keep the field set free to grow without breaking users.
 type BoltyInstrumentation :: Type
 data BoltyInstrumentation = BoltyInstrumentation
-  { biTracer            :: !Tracer
-  , biMeter             :: !Meter
-  , biDurationHist      :: !Histogram
-  , biServerFirstHist   :: !Histogram
-  , biServerLastHist    :: !Histogram
-  , biRowsHist          :: !Histogram
-  , biErrorsCounter     :: !(Counter Int64)
-  , biConnCountGauge    :: !(ObservableGauge Int64)
-  , biAcquisitionsCtr   :: !(ObservableCounter Int64)
-  , biWaitTimeCtr       :: !(ObservableCounter Int64)
+  { biTracer             :: !Tracer
+  , biMeter              :: !Meter
+  , biDurationHist       :: !Histogram
+  , biServerFirstHist    :: !Histogram
+  , biServerLastHist     :: !Histogram
+  , biRowsHist           :: !Histogram
+  , biErrorsCounter      :: !(Counter Int64)
+  , biConnEventsCounter  :: !(Counter Int64)
+  , biConnCountGauge     :: !(ObservableGauge Int64)
+  , biAcquisitionsCtr    :: !(ObservableCounter Int64)
+  , biWaitTimeCtr        :: !(ObservableCounter Int64)
+  , biEmitCallbackSpans  :: !Bool
+  -- ^ When 'True', 'instQueryLogger' and 'instErrorLogger' emit a span
+  -- at callback time. Set to 'False' (via
+  -- 'BoltyInstrumentationOptions') when bracketing queries with
+  -- 'withQuerySpan' so the trace is not double-spanned.
+  }
+
+
+-- | Options for 'newBoltyInstrumentationWith'. Use
+-- 'defaultBoltyInstrumentationOptions' as a starting point and override
+-- the fields you care about.
+type BoltyInstrumentationOptions :: Type
+data BoltyInstrumentationOptions = BoltyInstrumentationOptions
+  { bioEmitCallbackSpans :: !Bool
+  -- ^ When 'True' (default), 'instQueryLogger' and 'instErrorLogger'
+  -- emit a Client-kind span at callback time. The on-the-wire span has
+  -- zero duration because the callback fires post-query; latency lives
+  -- in the duration histogram. Set to 'False' when you are bracketing
+  -- each query with 'withQuerySpan' (which produces a real-timing
+  -- span); otherwise the trace would carry two spans per query.
+  }
+
+-- | The conservative default: emit callback spans (preserves the
+-- 'newBoltyInstrumentation' behaviour from 0.1.0.0).
+defaultBoltyInstrumentationOptions :: BoltyInstrumentationOptions
+defaultBoltyInstrumentationOptions = BoltyInstrumentationOptions
+  { bioEmitCallbackSpans = True
   }
 
 
@@ -84,7 +121,19 @@ newBoltyInstrumentation
   :: TracerProvider
   -> MeterProvider
   -> IO BoltyInstrumentation
-newBoltyInstrumentation tp mp = do
+newBoltyInstrumentation = newBoltyInstrumentationWith defaultBoltyInstrumentationOptions
+
+
+-- | Same as 'newBoltyInstrumentation' but takes a
+-- 'BoltyInstrumentationOptions'. Use when you want to disable the
+-- callback-time span emission (because you are bracketing queries with
+-- 'withQuerySpan' yourself).
+newBoltyInstrumentationWith
+  :: BoltyInstrumentationOptions
+  -> TracerProvider
+  -> MeterProvider
+  -> IO BoltyInstrumentation
+newBoltyInstrumentationWith opts tp mp = do
   let lib = InstrumentationLibrary
         { libraryName       = Internal.instrumentationLibraryName
         , libraryVersion    = Internal.instrumentationLibraryVersion
@@ -123,6 +172,10 @@ newBoltyInstrumentation tp mp = do
                    "db.client.operation.errors"
                    (Just "Count of queries that raised before completion.")
                    (Just "{error}") defaultAdvisoryParameters
+  connEvents  <- meterCreateCounterInt64 meter
+                   "db.client.connection.events"
+                   (Just "Discrete pool events: connect failures, validation failures, lifetime recycles, retry exhaustion.")
+                   (Just "{event}") defaultAdvisoryParameters
   connCount   <- meterCreateObservableGaugeInt64 meter
                    "db.client.connection.count"
                    (Just "Number of bolty connections currently checked out.")
@@ -137,16 +190,18 @@ newBoltyInstrumentation tp mp = do
                    (Just "ns") defaultAdvisoryParameters []
 
   pure BoltyInstrumentation
-    { biTracer            = tracer
-    , biMeter             = meter
-    , biDurationHist      = duration
-    , biServerFirstHist   = serverFirst
-    , biServerLastHist    = serverLast
-    , biRowsHist          = rows
-    , biErrorsCounter     = errors
-    , biConnCountGauge    = connCount
-    , biAcquisitionsCtr   = acqs
-    , biWaitTimeCtr       = waitNs
+    { biTracer             = tracer
+    , biMeter              = meter
+    , biDurationHist       = duration
+    , biServerFirstHist    = serverFirst
+    , biServerLastHist     = serverLast
+    , biRowsHist           = rows
+    , biErrorsCounter      = errors
+    , biConnEventsCounter  = connEvents
+    , biConnCountGauge     = connCount
+    , biAcquisitionsCtr    = acqs
+    , biWaitTimeCtr        = waitNs
+    , biEmitCallbackSpans  = bioEmitCallbackSpans opts
     }
 
 
@@ -170,11 +225,12 @@ instQueryLogger inst Bolty.QueryLog{..} _meta = do
   histogramRecord (biServerLastHist inst)  (fromIntegral qlServerLast)      attrs
   histogramRecord (biRowsHist inst)        (fromIntegral qlRowCount)        attrs
 
-  ctx  <- Ctx.getContext
-  span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
-  setQuerySpanAttributes span_ op qlCypher
-  OTel.addAttribute span_ ("db.neo4j.rows" :: T.Text) (fromIntegral qlRowCount :: Int64)
-  endSpan span_ Nothing
+  when (biEmitCallbackSpans inst) $ do
+    ctx  <- Ctx.getContext
+    span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
+    setQuerySpanAttributes span_ op qlCypher
+    OTel.addAttribute span_ ("db.neo4j.rows" :: T.Text) (fromIntegral qlRowCount :: Int64)
+    endSpan span_ Nothing
 
 
 -- | Callback for 'Database.Bolty.Connection.Type.Config'\'s @queryErrorLogger@.
@@ -190,12 +246,13 @@ instErrorLogger inst Bolty.QueryErrorLog{..} = do
   histogramRecord (biDurationHist inst) qelClientTime attrs
   counterAdd      (biErrorsCounter inst) 1 attrs
 
-  ctx   <- Ctx.getContext
-  span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
-  setQuerySpanAttributes span_ op qelCypher
-  OTel.addAttribute span_ ("db.error.type" :: T.Text) errorType
-  setStatus span_ (Error errorType)
-  endSpan span_ Nothing
+  when (biEmitCallbackSpans inst) $ do
+    ctx   <- Ctx.getContext
+    span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
+    setQuerySpanAttributes span_ op qelCypher
+    OTel.addAttribute span_ ("db.error.type" :: T.Text) errorType
+    setStatus span_ (Error errorType)
+    endSpan span_ Nothing
 
 
 -- | SpanArguments shared between the success and error paths. Marks the
@@ -213,6 +270,62 @@ setQuerySpanAttributes sp op cypher = do
   OTel.addAttribute sp ("db.operation" :: T.Text)         op
   OTel.addAttribute sp ("db.statement" :: T.Text)         (Internal.normalize cypher)
   OTel.addAttribute sp ("db.query.fingerprint" :: T.Text) (Internal.fingerprint cypher)
+
+
+-- | Callback for 'Database.Bolty.Pool.PoolConfig'\'s @poolEventLogger@.
+-- Increments @db.client.connection.events@ with an @event@ label that
+-- partitions by the 'Pool.PoolEvent' variant. The label vocabulary is
+-- four fixed strings, so cardinality stays bounded.
+--
+-- The 'Pool.PoolConnectFailed' constructor carries the underlying
+-- 'SomeException'; we deliberately do *not* surface its message as an
+-- attribute (same data-leak reasoning as 'Internal.classifyErrorType').
+instPoolEventLogger :: BoltyInstrumentation -> Pool.PoolEvent -> IO ()
+instPoolEventLogger inst ev = do
+  let typ = case ev of
+        Pool.PoolConnectFailed _   -> "connect_failed"      :: T.Text
+        Pool.PoolValidationFailed  -> "validation_failed"
+        Pool.PoolLifetimeRecycle   -> "lifetime_recycle"
+        Pool.PoolRetriesExhausted  -> "retries_exhausted"
+      attrs = addAttribute defaultAttributeLimits emptyAttributes "event" typ
+  counterAdd (biConnEventsCounter inst) 1 attrs
+
+
+-- | Bracket an 'IO' action with a Client-kind span whose duration matches
+-- the wall-clock cost of the query.
+--
+-- This is the alternative to the post-hoc span emitted by
+-- 'instQueryLogger': use it when you want the trace UI to show real
+-- waterfall timing for Neo4j queries inside an originating HTTP request
+-- span. Construct the 'BoltyInstrumentation' with
+--
+-- > defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+--
+-- so a single query produces a single span instead of two.
+--
+-- The span is nested under the ambient
+-- 'OpenTelemetry.Context.ThreadLocal' context. Attributes set:
+-- @db.system=neo4j@, @db.operation=<leading clause>@,
+-- @db.statement=<redacted>@, @db.query.fingerprint=<sha256[:12]>@. On
+-- failure, @db.error.type@ is added and span status is set to 'Error'
+-- before the exception propagates.
+withQuerySpan
+  :: BoltyInstrumentation
+  -> T.Text     -- ^ cypher (used for the operation label, redacted statement, and fingerprint)
+  -> IO a       -- ^ action — typically the bolty query
+  -> IO a
+withQuerySpan inst cypher action = do
+  let op = Internal.leadingClause cypher
+  inSpan' (biTracer inst) op clientSpanArgs $ \sp -> do
+    setQuerySpanAttributes sp op cypher
+    result <- try @SomeException action
+    case result of
+      Right v  -> pure v
+      Left exc -> do
+        let errType = Internal.classifyErrorType exc
+        OTel.addAttribute sp ("db.error.type" :: T.Text) errType
+        setStatus sp (Error errType)
+        throwIO exc
 
 
 -- | Wire the three pool observable instruments to a live 'Pool.BoltPool'.

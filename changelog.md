@@ -20,3 +20,14 @@ and this project adheres to the
   `queryErrorLogger`. Spans nested under the ambient trace context
   with redacted `db.statement` and a stable 12-char SHA-256
   `db.query.fingerprint`.
+- `instPoolEventLogger` callback for the bolty 0.3
+  `poolEventLogger` seam. Increments a new
+  `db.client.connection.events` counter labelled by event type
+  (`connect_failed` / `validation_failed` / `lifetime_recycle` /
+  `retries_exhausted`).
+- `withQuerySpan` bracketing variant for real-timing spans.
+  Constructs a Client-kind span whose on-the-wire duration matches
+  the query's wall-clock cost (instead of the zero-duration
+  post-hoc span emitted by `instQueryLogger`). Pair with
+  `BoltyInstrumentationOptions { bioEmitCallbackSpans = False }`
+  via `newBoltyInstrumentationWith` to avoid double-spanning.

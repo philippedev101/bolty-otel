@@ -26,11 +26,34 @@ main = do
         { Bolty.queryLogger      = Just (instQueryLogger inst)
         , Bolty.queryErrorLogger = Just (instErrorLogger inst)
         }
+      poolConfig = (Bolty.defaultPoolConfig)
+        { Bolty.poolEventLogger  = Just (instPoolEventLogger inst)
+        }
 
   pool <- Pool.createPool cfg poolConfig
   registerPoolMetrics inst pool
   -- ... run your app
 ```
+
+### Real-timing spans
+
+The default `instQueryLogger` emits a Client-kind span at *callback time*
+(after the query returns), so its on-the-wire duration is zero. If you
+want a real-timing span you can use in waterfall traces, switch to
+`withQuerySpan`:
+
+```haskell
+inst <- newBoltyInstrumentationWith
+  defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+  tracerProvider meterProvider
+
+-- Bracket every bolty query with withQuerySpan to get a real span:
+result <- withQuerySpan inst cypher $
+  Bolty.query cypher params
+```
+
+Setting `bioEmitCallbackSpans = False` skips the post-hoc span emission so
+you get one span per query (the bracketed one), not two.
 
 ## What it records
 
