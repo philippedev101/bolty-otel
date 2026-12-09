@@ -216,7 +216,7 @@ newBoltyInstrumentationWith opts tp mp = do
 -- in the duration histogram; the span is for in-trace context and the
 -- redacted statement attribute, not waterfall timing. Hosts that need
 -- proper waterfall spans should bracket the query with their own
--- 'inSpan' in app code.
+-- @inSpan@ in app code.
 instQueryLogger :: BoltyInstrumentation -> Bolty.QueryLog -> Bolty.QueryMeta -> IO ()
 instQueryLogger inst Bolty.QueryLog{..} _meta = do
   let op    = Internal.leadingClause qlCypher

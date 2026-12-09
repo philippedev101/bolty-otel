@@ -26,8 +26,8 @@ maintainer:          philippedev101@gmail.com
 copyright:           (c) 2026 philippedev101
 category:            Database
 license-file:        LICENSE
-tested-with:         GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3
-extra-source-files:
+tested-with:         GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3 || == 9.12.4
+extra-doc-files:
 - readme.md
 - changelog.md
 
@@ -77,21 +77,21 @@ library:
     - OpenTelemetry.Instrumentation.Bolty.Internal
   dependencies:
     - base16-bytestring    >= 1.0 && < 1.1
-    - bolty                >= 0.3.0.0 && < 0.4
+    - bolty                >= 0.4.0.0 && < 0.5
     - cryptohash-sha256    >= 0.11 && < 0.12
-    - hs-opentelemetry-api ^>= 1.0
+    - hs-opentelemetry-api >= 1.0 && < 1.1
 
 tests:
   bolty-otel-test:
     source-dirs: test
     main: Main.hs
     dependencies:
-      - bolty
+      - bolty                >= 0.4.0.0 && < 0.5
       - bolty-otel
-      - hs-opentelemetry-api
-      - sandwich
-      - unordered-containers
-      - vector
+      - hs-opentelemetry-api >= 1.0 && < 1.1
+      - sandwich             >= 0.2 && < 0.4
+      - unordered-containers >= 0.2 && < 0.3
+      - vector               >= 0.13 && < 0.14
     ghc-options:
       - -Wno-missing-export-lists
       - -Wno-missing-local-signatures

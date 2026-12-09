@@ -20,7 +20,7 @@ and this project adheres to the
   `queryErrorLogger`. Spans nested under the ambient trace context
   with redacted `db.statement` and a stable 12-char SHA-256
   `db.query.fingerprint`.
-- `instPoolEventLogger` callback for the bolty 0.3
+- `instPoolEventLogger` callback for the bolty 0.4
   `poolEventLogger` seam. Increments a new
   `db.client.connection.events` counter labelled by event type
   (`connect_failed` / `validation_failed` / `lifetime_recycle` /

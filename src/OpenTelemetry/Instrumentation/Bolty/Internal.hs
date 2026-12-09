@@ -36,7 +36,7 @@ import qualified Database.Bolty.Connection.Type as Bolty (Error(..))
 -- uppercase. Two-word clauses ('DETACH DELETE', 'LOAD CSV') are folded to
 -- their first word; the OpenTelemetry semantic conventions only ask for a
 -- low-cardinality operation label, not a perfect classifier. Queries that
--- open with a comment or a non-keyword return 'unknown'.
+-- open with a comment or a non-keyword return @unknown@.
 --
 -- >>> leadingClause "MATCH (n:User) RETURN n"
 -- "MATCH"
