@@ -1,6 +1,7 @@
 module Main (main) where
 
 import           Control.Exception                  (ErrorCall(..), SomeException, throwIO, toException, try, evaluate)
+import           System.IO.Error                    (doesNotExistErrorType, mkIOError)
 import           Control.Monad                      (forM_)
 import           Control.Monad.IO.Class             (liftIO)
 import           Data.IORef                         (modifyIORef, newIORef, readIORef, writeIORef)
@@ -115,9 +116,11 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
       Internal.classifyErrorType (toException BoltyError.ResponseErrorIgnored)
         `shouldBe` "ResponseErrorIgnored"
 
-    it "returns the first show-token for non-bolty exceptions" $
+    it "classifies IOExceptions by IOErrorType without leaking filenames" $ do
       Internal.classifyErrorType (toException (userError "boom"))
-        `shouldBe` "user"
+        `shouldBe` "user error"
+      Internal.classifyErrorType (toException (mkIOError doesNotExistErrorType "openFile" Nothing (Just "/secret/path.txt")))
+        `shouldBe` "does not exist"
 
     it "caps at 80 characters defensively" $ do
       -- An ErrorCall whose show is much longer than 80 chars: typ stays bounded.

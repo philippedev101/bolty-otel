@@ -227,11 +227,10 @@ instQueryLogger inst Bolty.QueryLog{..} _meta = do
   histogramRecord (biRowsHist inst)        (fromIntegral qlRowCount)        attrs
 
   when (biEmitCallbackSpans inst) $ do
-    ctx  <- Ctx.getContext
-    span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
-    setQuerySpanAttributes span_ op qlCypher
-    OTel.addAttribute span_ ("db.neo4j.rows" :: T.Text) (fromIntegral qlRowCount :: Int64)
-    endSpan span_ Nothing
+    ctx <- Ctx.getContext
+    bracket (createSpan (biTracer inst) ctx op clientSpanArgs) (`endSpan` Nothing) $ \span_ -> do
+      setQuerySpanAttributes span_ op qlCypher
+      OTel.addAttribute span_ ("db.neo4j.rows" :: T.Text) (fromIntegral qlRowCount :: Int64)
 
 
 -- | Callback for 'Database.Bolty.Connection.Type.Config'\'s @queryErrorLogger@.
@@ -248,12 +247,11 @@ instErrorLogger inst Bolty.QueryErrorLog{..} = do
   counterAdd      (biErrorsCounter inst) 1 attrs
 
   when (biEmitCallbackSpans inst) $ do
-    ctx   <- Ctx.getContext
-    span_ <- createSpan (biTracer inst) ctx op clientSpanArgs
-    setQuerySpanAttributes span_ op qelCypher
-    OTel.addAttribute span_ ("db.error.type" :: T.Text) errorType
-    setStatus span_ (Error errorType)
-    endSpan span_ Nothing
+    ctx <- Ctx.getContext
+    bracket (createSpan (biTracer inst) ctx op clientSpanArgs) (`endSpan` Nothing) $ \span_ -> do
+      setQuerySpanAttributes span_ op qelCypher
+      OTel.addAttribute span_ ("db.error.type" :: T.Text) errorType
+      setStatus span_ (Error errorType)
 
 
 -- | SpanArguments shared between the success and error paths. Marks the

@@ -17,13 +17,14 @@ module OpenTelemetry.Instrumentation.Bolty.Internal
   , instrumentationLibraryVersion
   ) where
 
-import           Control.Exception        (SomeException, fromException)
+import           Control.Exception        (IOException, SomeException, fromException)
 import qualified Crypto.Hash.SHA256       as SHA256
 import qualified Data.ByteString.Base16   as B16
 import           Data.Char                (isAlpha, isAlphaNum, isDigit, isSpace, toUpper)
 import           Data.Text                (Text)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as TE
+import           System.IO.Error          (ioeGetErrorType)
 
 import qualified Database.Bolty.Connection.Type as Bolty (Error(..))
 
@@ -156,7 +157,9 @@ classifyErrorType exc =
   case fromException exc :: Maybe Bolty.Error of
     Just (Bolty.ResponseErrorFailure code _msg) -> code
     Just other -> firstToken (show other)
-    Nothing    -> firstToken (show exc)
+    Nothing    -> case fromException exc :: Maybe IOException of
+      Just ioe -> T.pack (take 80 (show (ioeGetErrorType ioe)))
+      Nothing  -> firstToken (show exc)
   where
     firstToken :: String -> Text
     firstToken = T.pack . take 80 . takeWhile (\c -> c /= ' ' && c /= '\n')
