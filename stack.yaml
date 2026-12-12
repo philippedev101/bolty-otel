@@ -2,10 +2,10 @@ resolver: lts-24.33
 
 packages:
 - .
-- ../bolty
-- ../packstream
 
 extra-deps:
+- bolty-0.4.0.0
+- packstream-bolt-0.1.2.0
 - validation-selective-0.2.0.0
 - persist-1.0.0.0
 - hs-opentelemetry-api-1.0.0.0
@@ -19,7 +19,3 @@ allow-newer-deps:
 - validation-selective
 
 system-ghc: true
-
-nix:
-  enable: true
-  packages: [zlib]

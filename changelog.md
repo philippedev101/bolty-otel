@@ -2,39 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to the
-[Haskell Package Versioning Policy](https://pvp.haskell.org/).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to the [Haskell Package Versioning Policy](https://pvp.haskell.org/).
 
-## 0.1.0.0 (unreleased)
+## 0.1.0.0
 
-- Initial release. `OpenTelemetry.Instrumentation.Bolty` exports
-  `BoltyInstrumentation` with `instQueryLogger` / `instErrorLogger`
-  callbacks for the bolty `queryLogger` / `queryErrorLogger` seams,
-  plus `registerPoolMetrics` for the pool observable instruments.
-- Per-query OTLP histograms for client time, server-first,
-  server-last, returned rows, sized with sub-millisecond
-  explicit-bucket boundaries via
-  `OpenTelemetry.Metric.AdvisoryParameters`.
-- `db.client.operation.errors` counter recorded from
-  `queryErrorLogger`. Spans nested under the ambient trace context
-  with redacted `db.statement` and a stable 12-char SHA-256
-  `db.query.fingerprint`.
-- `instPoolEventLogger` callback for the bolty 0.4
-  `poolEventLogger` seam. Increments a new
-  `db.client.connection.events` counter labelled by event type
-  (`connect_failed` / `validation_failed` / `lifetime_recycle` /
-  `retries_exhausted`) plus `db.system="neo4j"` for consistency
-  with the other instruments.
-- `withQuerySpan` bracketing variant for real-timing spans.
-  Constructs a Client-kind span whose on-the-wire duration matches
-  the query's wall-clock cost (instead of the zero-duration
-  post-hoc span emitted by `instQueryLogger`). Pair with
-  `BoltyInstrumentationOptions { bioEmitCallbackSpans = False }`
-  via `newBoltyInstrumentationWith` to avoid double-spanning.
-  Implemented as a manual `createSpan` / `try` / `endSpan` bracket
-  rather than `inSpan'` — the latter's built-in error path calls
-  `setStatus s (Error (displayException e))`, which would both
-  overwrite the Neo4j-code-aware status from
-  `classifyErrorType` and re-leak unredacted user data the
-  `db.statement` redaction had just stripped.
+Initial release of the OpenTelemetry instrumentation companion for `bolty` (>= 0.4.0.0).
+
+`OpenTelemetry.Instrumentation.Bolty` provides `BoltyInstrumentation` with `newBoltyInstrumentation` and `newBoltyInstrumentationWith`, registering 9 OTel-compliant instruments under scope `bolty-otel` (4 per-query histograms with explicit bucket advisories, 2 synchronous counters for query errors and pool lifecycle events, and 3 observable pool instruments).
+
+Callbacks plug directly into bolty's logging seams: `instQueryLogger` for `queryLogger`, `instErrorLogger` for `queryErrorLogger` (covering regular queries, `bolty-streamly` streaming failures, and `BEGIN`/`COMMIT`/`ROLLBACK` errors), and `instPoolEventLogger` for `poolEventLogger`.
+
+Pool observables can be attached to either a single-server `BoltPool` (`registerPoolMetrics`) or a cluster `RoutingPool` (`registerRoutingPoolMetrics`), both returning a composite `ObservableCallbackHandle` for clean unregistration.
+
+`withQuerySpan` provides a `(MonadIO m, MonadMask m)` span bracket for real-timing waterfall spans across `IO`, `BoltM` (`effectful`), `Database.Bolty.Mtl.BoltMtl`, and transformer stacks such as `ExceptT`, pairing with `bioEmitCallbackSpans = False` to avoid duplicate spans.
+
+`OpenTelemetry.Instrumentation.Bolty.Internal` exports the Cypher redactor (`normalize`), allowlist-bounded clause classifier (`leadingClause`), stable 12-character SHA-256 `fingerprint`, leak-safe exception classifier (`classifyErrorType`), and default histogram bucket boundaries (`defaultLatencyBucketsMs`, `defaultRowBuckets`).

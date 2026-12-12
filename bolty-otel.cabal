@@ -10,19 +10,24 @@ synopsis:       OpenTelemetry instrumentation for the bolty Neo4j driver
 description:    OpenTelemetry instrumentation companion for the bolty Neo4j Bolt
                 driver. Provides:
                 .
-                * A 'BoltyInstrumentation' that records OTLP-shaped histograms,
-                  counters, and observable instruments through callbacks installed
-                  on a bolty 'Config'.
-                * Per-query span tracing nested under the ambient trace context,
-                  with the cypher statement redacted and a stable query
-                  fingerprint as a span attribute.
+                * A @BoltyInstrumentation@ handle that records OTLP-shaped histograms,
+                  counters, and observable pool instruments through callbacks installed
+                  on bolty's @Config@ and @PoolConfig@.
+                .
+                * Per-query @Client@ span tracing nested under the ambient trace
+                  context, with Cypher statements redacted, sorted parameter keys
+                  recorded (never values), and a stable 12-character SHA-256 query
+                  fingerprint for grouping traces.
+                .
                 * Pool observable instruments (active connections, lifetime
-                  acquisitions, cumulative wait time) sampled from
-                  'Database.Bolty.Pool.poolCounters' at collection time.
+                  acquisitions, cumulative wait time) for both @BoltPool@ and
+                  @RoutingPool@, plus a polymorphic @withQuerySpan@ bracket for
+                  real-timing waterfall spans across @IO@, @effectful@, and @mtl@
+                  stacks.
                 .
                 Follows the cross-driver instrumentation convention used by
-                hs-opentelemetry-instrumentation-postgresql-simple: depends on
-                hs-opentelemetry-api only, leaves @TracerProvider@ and
+                @hs-opentelemetry-instrumentation-postgresql-simple@: depends on
+                @hs-opentelemetry-api@ only and leaves @TracerProvider@ and
                 @MeterProvider@ construction to the host application.
 category:       Database
 homepage:       https://github.com/philippedev101/bolty-otel#readme
@@ -44,7 +49,7 @@ source-repository head
   location: https://github.com/philippedev101/bolty-otel
 
 flag dev
-  description: Turn on -Werror
+  description: Turn on -Werror and other developer flags
   manual: True
   default: False
 
@@ -57,22 +62,21 @@ library
   hs-source-dirs:
       src
   default-extensions:
-      DataKinds
       DerivingStrategies
-      DuplicateRecordFields
       LambdaCase
       OverloadedRecordDot
       OverloadedStrings
-      RecordWildCards
       StandaloneKindSignatures
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
   build-depends:
-      base >=4.18 && <5
+      base >=4.18 && <4.22
     , base16-bytestring ==1.0.*
     , bolty >=0.4.0.0 && <0.5
     , cryptohash-sha256 ==0.11.*
+    , exceptions ==0.10.*
     , hs-opentelemetry-api ==1.0.*
     , text >=2.0 && <2.2
+    , unordered-containers >=0.2.10 && <0.3
   default-language: GHC2021
   if flag(dev)
     ghc-options: -Werror
@@ -81,27 +85,32 @@ test-suite bolty-otel-test
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
+      Test.Otel.MockBolt
+      Test.Otel.Recorder
       Paths_bolty_otel
   hs-source-dirs:
       test
   default-extensions:
-      DataKinds
       DerivingStrategies
-      DuplicateRecordFields
       LambdaCase
       OverloadedRecordDot
       OverloadedStrings
-      RecordWildCards
       StandaloneKindSignatures
-  ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-unused-imports -Wno-unused-packages -Wno-x-partial
+  ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction
   build-depends:
-      base >=4.18 && <5
+      base >=4.18 && <4.22
     , bolty >=0.4.0.0 && <0.5
     , bolty-otel
+    , bytestring >=0.11 && <0.13
+    , data-default >=0.7 && <0.9
     , hs-opentelemetry-api ==1.0.*
+    , mtl >=2.2 && <2.4
+    , network >=3.1.2 && <3.3
+    , packstream-bolt >=0.1.1.0 && <0.2
     , sandwich >=0.2 && <0.4
     , text >=2.0 && <2.2
-    , unordered-containers ==0.2.*
+    , unordered-containers >=0.2.10 && <0.3
+    , validation-selective ==0.2.*
     , vector ==0.13.*
   default-language: GHC2021
   if flag(dev)

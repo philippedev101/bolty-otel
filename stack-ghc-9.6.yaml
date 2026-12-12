@@ -2,10 +2,10 @@ resolver: lts-22.44
 
 packages:
 - .
-- ../bolty
-- ../packstream
 
 extra-deps:
+- bolty-0.4.0.0
+- packstream-bolt-0.1.2.0
 - validation-selective-0.2.0.0
 - persist-1.0.0.0
 - hs-opentelemetry-api-1.0.0.0
@@ -13,16 +13,9 @@ extra-deps:
 - hs-opentelemetry-semantic-conventions-1.40.0.0
 - thread-utils-context-0.4.1.0
 - thread-utils-finalizers-0.1.1.0
-- effectful-2.6.1.0
-- effectful-core-2.6.1.0
-- strict-mutable-base-1.1.0.0
 
 allow-newer: true
 allow-newer-deps:
 - validation-selective
 
 system-ghc: true
-
-nix:
-  enable: true
-  packages: [zlib]

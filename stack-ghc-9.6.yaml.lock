@@ -5,6 +5,20 @@
 
 packages:
 - completed:
+    hackage: bolty-0.4.0.0@sha256:e5e20c7d2893e5e85357e733efbb22ac8316aa36559aaeb1017f7320969ba305,6335
+    pantry-tree:
+      sha256: ca74af0ba6b98bfff598db7dd56e08b8516057a7be437abfa8dccbb268e6c038
+      size: 3353
+  original:
+    hackage: bolty-0.4.0.0
+- completed:
+    hackage: packstream-bolt-0.1.2.0@sha256:71bd9f3b7b8e3458f05fe40c2df9c6bf576fab565b5dcfbe99ebdbe6bf89a2ba,4079
+    pantry-tree:
+      sha256: df07d1979cb02ae653cd30b70537185ab429f91445d0f0d9bc9daa0f4086cd29
+      size: 1265
+  original:
+    hackage: packstream-bolt-0.1.2.0
+- completed:
     hackage: validation-selective-0.2.0.0@sha256:a88df9c19a26509fc4b8098b2e110336efda7e4bc0389dd58bcf327e1726005e,3917
     pantry-tree:
       sha256: 82a8a83073ac0a360b72c27a8fb6952b4566a20d1ea389b65f738303423177da
@@ -53,27 +67,6 @@ packages:
       size: 400
   original:
     hackage: thread-utils-finalizers-0.1.1.0
-- completed:
-    hackage: effectful-2.6.1.0@sha256:d385db82b183dae60880fceae76ec08e1a52a4fc5fec648d2cc7657e02750b57,7732
-    pantry-tree:
-      sha256: 9c637b1adacb65e13b729a7f9a5e2c3cddea6c38eff43c84e1585d81018eec3d
-      size: 3409
-  original:
-    hackage: effectful-2.6.1.0
-- completed:
-    hackage: effectful-core-2.6.1.0@sha256:1305376587c18202cf517377b22bf24eb76fbbdd37aaf3863cdfd5f401d9cb15,4500
-    pantry-tree:
-      sha256: 5d42fb066d44b8382383f99fa52c1a770804187bb3cba24fe37ac91b98860d09
-      size: 2543
-  original:
-    hackage: effectful-core-2.6.1.0
-- completed:
-    hackage: strict-mutable-base-1.1.0.0@sha256:b1c039f6b179aedb420a90cbe15d3c3e78fbaaa7146ed02700b84c6018ee734f,1430
-    pantry-tree:
-      sha256: 72f03d9f5f5ad68f71e3405f8060b7a1b0875cd3f6a73ac52b8b2f091ae984d2
-      size: 439
-  original:
-    hackage: strict-mutable-base-1.1.0.0
 snapshots:
 - completed:
     sha256: 238fa745b64f91184f9aa518fe04bdde6552533d169b0da5256670df83a0f1a9
