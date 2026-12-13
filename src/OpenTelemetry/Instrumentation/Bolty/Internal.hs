@@ -257,7 +257,7 @@ normalize = go PrevOp False False mempty
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
         | isAlpha c || c == '_' ->
             let (ident, rest') = T.span isIdentRest s
-                nextPrev = if isExprKeyword ident then PrevKeyword else PrevIdent
+                nextPrev = if prev /= PrevDot && isExprKeyword ident then PrevKeyword else PrevIdent
             in go nextPrev False True (emit needSp hadOut acc (TLB.fromText ident)) rest'
         | isDigit c ->
             go PrevIdent False True (emit needSp hadOut acc (TLB.singleton c)) rest

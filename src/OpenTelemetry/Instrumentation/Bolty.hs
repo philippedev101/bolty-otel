@@ -48,6 +48,7 @@ module OpenTelemetry.Instrumentation.Bolty
   , Internal.defaultRowBuckets
   ) where
 
+import           Control.Concurrent.MVar          (MVar, modifyMVar, newMVar)
 import           Control.Exception                (SomeAsyncException, SomeException, catch,
                                                    finally, fromException, mask_, onException,
                                                    throwIO)
@@ -58,7 +59,7 @@ import           Control.Monad.IO.Class           (MonadIO, liftIO)
 import qualified Data.HashMap.Lazy                as H
 import qualified Data.HashSet                     as HS
 import           Data.Int                         (Int64)
-import           Data.IORef                       (IORef, atomicModifyIORef', newIORef)
+import           Data.IORef                       (atomicModifyIORef', newIORef)
 import           Data.Kind                        (Type)
 import qualified Data.List                        as L
 import           Data.Text                        (Text)
@@ -407,7 +408,7 @@ withQuerySpan inst cypher action = do
       ctx   <- Ctx.getContext
       sp    <- createSpanWithoutCallStack (biTracer inst) ctx op spanArgs
       token <- Ctx.attachContext (OTelCtx.insertSpan sp ctx)
-                 `onException` endSpan sp Nothing
+                 `onException` swallowSync (endSpan sp Nothing)
       pure (sp, token))
     (\(sp, token) exitCase -> liftIO $ do
       let recordErr :: IO ()
@@ -426,7 +427,8 @@ withQuerySpan inst cypher action = do
                   setStatus sp (Error errType)
             ExitCaseSuccess _ -> pure ()
             ExitCaseAbort     -> pure ()
-      recordErr `finally` (Ctx.detachContext token `finally` endSpan sp Nothing))
+      swallowSync recordErr
+        `finally` (Ctx.detachContext token `finally` swallowSync (endSpan sp Nothing)))
     (\_ -> action)
 
 
@@ -496,29 +498,36 @@ registerRoutingPoolMetricsNamed inst poolName rp =
 
 -- | Strict monotonic tracker protecting cumulative OTel t'ObservableCounter's
 -- from ever decreasing (e.g. when a t'Database.Bolty.RoutingPool' evicts a
--- server pool or is destroyed prior to callback unregistration). Uses a
--- top-level strict 2-constructor ADT (not @Maybe@) so @atomicModifyIORef'@
--- forces both @Int64@ fields on every scrape even if @observe@ is lazy\/noop.
+-- server pool or is destroyed prior to callback unregistration). Stored behind
+-- an 'MVar' so overlapping metric scrapes linearize @readCounters@ with the
+-- state update, and evaluated strictly so no thunk chain can accumulate even
+-- if @observe@ is lazy\/noop.
 type MonotonicState :: Type
 data MonotonicState
   = MonotonicInit
   | MonotonicRunning !Int64 !Int64
 
 
-newMonotonicRef :: IO (IORef MonotonicState)
-newMonotonicRef = newIORef MonotonicInit
-
-
-stepMonotonic :: IORef MonotonicState -> Int64 -> IO Int64
-stepMonotonic ref rawVal =
+stepMonotonicPure :: MonotonicState -> Int64 -> (MonotonicState, Int64)
+stepMonotonicPure st rawVal =
   let !cur = max 0 rawVal
-  in atomicModifyIORef' ref $ \case
+  in case st of
        MonotonicInit ->
-         (MonotonicRunning cur cur, cur)
+         let !st' = MonotonicRunning cur cur
+         in (st', cur)
        MonotonicRunning prevRaw prevCum ->
          let !delta  = if cur >= prevRaw then cur - prevRaw else 0
              !newCum = if prevCum > maxBound - delta then maxBound else prevCum + delta
-         in (MonotonicRunning cur newCum, newCum)
+             !st'    = MonotonicRunning cur newCum
+         in (st', newCum)
+
+
+readMonotonic :: MVar MonotonicState -> IO Int64 -> IO Int64
+readMonotonic mvar readRaw =
+  modifyMVar mvar $ \st -> do
+    rawVal <- readRaw
+    let (!st', !val) = stepMonotonicPure st rawVal
+    pure (st', val)
 
 
 registerCounterSource
@@ -529,21 +538,19 @@ registerCounterSource
 registerCounterSource inst mPoolName readCounters = mask_ $ do
   let countAttrs  = mkPoolConnCountAttrs mPoolName
       systemAttrs = mkPoolSystemAttrs mPoolName
-  acqsRef <- newMonotonicRef
-  waitRef <- newMonotonicRef
+  acqsVar <- newMVar MonotonicInit
+  waitVar <- newMVar MonotonicInit
   doneRef <- newIORef False
 
   hCount <- observableGaugeRegisterCallback (biConnCountGauge inst) $ \result -> do
     counters <- readCounters
     observe result (fromIntegral counters.pcActive) countAttrs
   hAcqs <- (observableCounterRegisterCallback (biAcquisitionsCtr inst) $ \result -> do
-    counters <- readCounters
-    val <- stepMonotonic acqsRef (fromIntegral counters.pcTotalAcqs)
+    val <- readMonotonic acqsVar (fromIntegral . (.pcTotalAcqs) <$> readCounters)
     observe result val systemAttrs)
       `onException` unregisterObservableCallback hCount
   hWait <- (observableCounterRegisterCallback (biWaitTimeCtr inst) $ \result -> do
-    counters <- readCounters
-    val <- stepMonotonic waitRef (word64ToInt64 counters.pcTotalWaitNs)
+    val <- readMonotonic waitVar (word64ToInt64 . (.pcTotalWaitNs) <$> readCounters)
     observe result val systemAttrs)
       `onException` (unregisterObservableCallback hAcqs `finally` unregisterObservableCallback hCount)
   pure $ ObservableCallbackHandle $ mask_ $ do

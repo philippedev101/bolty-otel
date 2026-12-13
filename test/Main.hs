@@ -2,7 +2,7 @@ module Main (main) where
 
 import           Control.Exception                            (AsyncException(..), ErrorCall(..),
                                                                Exception, SomeAsyncException(..),
-                                                               SomeException, fromException,
+                                                               SomeException, fromException, throw,
                                                                throwIO, toException, try)
 import           Control.Monad                                (forM_)
 import           Control.Monad.Except                         (ExceptT, runExceptT, throwError)
@@ -35,6 +35,8 @@ import           OpenTelemetry.Metric.Core                    (AdvisoryParameter
                                                                noopMeter, noopMeterProvider,
                                                                validateInstrumentName,
                                                                validateInstrumentUnit)
+import           OpenTelemetry.Processor.Span                 (FlushResult(..), ShutdownResult(..),
+                                                               SpanProcessor(..))
 import           OpenTelemetry.Trace.Core                     (ExceptionClassification(..),
                                                                ExceptionResponse(..),
                                                                InstrumentationLibrary(..),
@@ -140,10 +142,10 @@ normalizeSpec = describe "normalize" $ do
     Internal.fingerprint "RETURN -5"
       `shouldBe` Internal.fingerprint "RETURN 5"
 
-  it "preserves binary arithmetic operators without eating + or - and stays idempotent" $ do
-    Internal.normalize "RETURN 1+x, 10-5, 10 - 5, 10 - -5, (x)-5, a-5, 1-n.y, a+1"
-      `shouldBe` "RETURN ?+x, ?-?, ? - ?, ? - ?, (x)-?, a-?, ?-n.y, a+?"
-    let expr = "RETURN 1+x, 10-5, 10 - -5, (x)-5, a-5"
+  it "preserves binary arithmetic operators without eating + or - (including keyword-named properties) and stays idempotent" $ do
+    Internal.normalize "RETURN 1+x, 10-5, 10 - 5, 10 - -5, (x)-5, a-5, 1-n.y, a+1, n.in -1, n.case -2, n.return - 3"
+      `shouldBe` "RETURN ?+x, ?-?, ? - ?, ? - ?, (x)-?, a-?, ?-n.y, a+?, n.in -?, n.case -?, n.return - ?"
+    let expr = "RETURN 1+x, 10-5, 10 - -5, (x)-5, a-5, n.in -1"
     Internal.normalize (Internal.normalize expr) `shouldBe` Internal.normalize expr
 
   it "preserves Cypher path range operators (*1..5, *..5, *1..)" $ do
@@ -712,6 +714,47 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
     expectNoAmbientSpan "after ExceptT abort" =<< Ctx.getContext
     ended <- drainEndedSpans sr
     length ended `shouldBe` 1
+
+  it "does not lose results or mask Bolt errors when SpanProcessor.onEnd or ExceptionHandler throws synchronously (still propagates async)" $ liftIO $ do
+    let badProc exc = SpanProcessor
+          { spanProcessorOnStart    = \_ _ -> pure ()
+          , spanProcessorOnEnd      = \_ -> throwIO exc
+          , spanProcessorShutdown   = pure ShutdownSuccess
+          , spanProcessorForceFlush = pure FlushSuccess
+          }
+        optsSyncHandler = emptyTracerProviderOptions
+          { tracerProviderOptionsExceptionHandlers = [\ _ -> error "broken exception handler"]
+          }
+        optsAsyncHandler = emptyTracerProviderOptions
+          { tracerProviderOptionsExceptionHandlers = [\ _ -> throw ThreadKilled]
+          }
+    tpSync <- createTracerProvider [badProc (toException (userError "exporter dead"))] optsSyncHandler
+    instSync <- newBoltyInstrumentationWith
+      defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+      tpSync noopMeterProvider
+
+    -- Normal return value is preserved and ambient context detached even if onEnd throws
+    res <- withQuerySpan instSync "RETURN 1" (pure (99 :: Int))
+    res `shouldBe` 99
+    expectNoAmbientSpan "after throwing onEnd success" =<< Ctx.getContext
+
+    -- Real Bolty.Error is NOT masked even when BOTH ExceptionHandler and onEnd throw synchronously
+    caught <- try @Bolty.Error @() $
+      withQuerySpan instSync "MATCH (n) RETURN n" (throwIO (Bolty.TimeOut "real-timeout"))
+    case caught of
+      Left (Bolty.TimeOut "real-timeout") -> pure ()
+      other -> expectationFailure ("Expected real Bolty.TimeOut, got: " <> show other)
+    expectNoAmbientSpan "after throwing handler/onEnd failure" =<< Ctx.getContext
+
+    -- Async exception inside recordErr (ExceptionHandler) still propagates and detaches context
+    (tpAsync, _sr) <- newSpanRecorderWith optsAsyncHandler
+    instAsync <- newBoltyInstrumentationWith
+      defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+      tpAsync noopMeterProvider
+    rAsync <- try @AsyncException @() $
+      withQuerySpan instAsync "RETURN 1" (throwIO (Bolty.TimeOut "trigger-handler"))
+    rAsync `shouldBe` Left ThreadKilled
+    expectNoAmbientSpan "after async handler" =<< Ctx.getContext
 
 
 -- ---------------------------------------------------------------------------
