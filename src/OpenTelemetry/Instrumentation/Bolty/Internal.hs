@@ -19,12 +19,13 @@ module OpenTelemetry.Instrumentation.Bolty.Internal
   , instrumentationLibraryVersion
   ) where
 
+import           Control.Applicative      ((<|>))
 import           Control.Exception        (AsyncException(..), IOException, SomeAsyncException(..),
                                            SomeException(..), fromException)
 import qualified Crypto.Hash.SHA256       as SHA256
 import qualified Data.ByteString.Base16   as B16
-import           Data.Char                (isAlpha, isAlphaNum, isDigit, isHexDigit, isOctDigit,
-                                           isSpace, toUpper)
+import           Data.Char                (isAlpha, isAlphaNum, isAscii, isDigit, isHexDigit,
+                                           isOctDigit, isSpace, toUpper)
 import qualified Data.HashSet             as HS
 import           Data.Kind                (Type)
 import           Data.Text                (Text)
@@ -80,14 +81,26 @@ leadingClause t =
 stripLeadingTrivia :: Text -> Text
 stripLeadingTrivia s =
   let s1 = T.dropWhile isSpace s
-  in if "//" `T.isPrefixOf` s1
-       then stripLeadingTrivia (T.dropWhile (\c -> c /= '\n' && c /= '\r') (T.drop 2 s1))
-       else if "/*" `T.isPrefixOf` s1
-         then case T.breakOn "*/" (T.drop 2 s1) of
-                (_, rest)
-                  | T.null rest -> T.empty
-                  | otherwise   -> stripLeadingTrivia (T.drop 2 rest)
-         else s1
+  in case T.stripPrefix "//" s1 of
+       Just rest -> stripLeadingTrivia (dropLineComment rest)
+       Nothing   -> case T.stripPrefix "/*" s1 of
+         Just rest -> maybe T.empty stripLeadingTrivia (dropBlockComment rest)
+         Nothing   -> s1
+
+
+-- | Drop the body of a single-line @\/\/@ comment up to (not including) the
+-- line terminator.
+dropLineComment :: Text -> Text
+dropLineComment = T.dropWhile (\ch -> ch /= '\n' && ch /= '\r')
+
+
+-- | Drop the body and closing @*\/@ delimiter of a block comment. Returns
+-- 'Nothing' if the comment is unclosed before end-of-input.
+dropBlockComment :: Text -> Maybe Text
+dropBlockComment s = case T.breakOn "*/" s of
+  (_, afterComment)
+    | T.null afterComment -> Nothing
+    | otherwise           -> Just (T.drop 2 afterComment)
 
 
 -- | Finite allowlist of valid Cypher leading clauses and Bolt transaction
@@ -231,13 +244,11 @@ normalize = go PrevOp False False mempty
         | isSpace c ->
             go (afterSpace prev) True hadOut acc (T.dropWhile isSpace rest)
         | c == '/' && "/" `T.isPrefixOf` rest ->
-            let rest' = T.dropWhile (\ch -> ch /= '\n' && ch /= '\r') (T.drop 1 rest)
-            in go (afterSpace prev) True hadOut acc rest'
+            go (afterSpace prev) True hadOut acc (dropLineComment (T.drop 1 rest))
         | c == '/' && "*" `T.isPrefixOf` rest ->
-            case T.breakOn "*/" (T.drop 1 rest) of
-              (_, afterComment)
-                | T.null afterComment -> TL.toStrict (TLB.toLazyText acc)
-                | otherwise -> go (afterSpace prev) True hadOut acc (T.drop 2 afterComment)
+            case dropBlockComment (T.drop 1 rest) of
+              Nothing    -> TL.toStrict (TLB.toLazyText acc)
+              Just rest' -> go (afterSpace prev) True hadOut acc rest'
         | c == '\'' || c == '"' ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) (skipQuoted c rest)
         | c == '`' ->
@@ -389,9 +400,7 @@ consumeUnsignedNumber s = case T.uncons s of
 
 
 consumeNumber :: Text -> Maybe Text
-consumeNumber s = case consumeLeadingDotFloat s of
-  Just rest -> Just rest
-  Nothing   -> consumeUnsignedNumber s
+consumeNumber s = consumeLeadingDotFloat s <|> consumeUnsignedNumber s
 
 
 isIdentRest :: Char -> Bool
@@ -472,12 +481,7 @@ isValidErrorCode code = not (T.null code) && T.all isValidCodeChar code
 
 isValidCodeChar :: Char -> Bool
 isValidCodeChar c =
-  (c >= 'A' && c <= 'Z')
-    || (c >= 'a' && c <= 'z')
-    || (c >= '0' && c <= '9')
-    || c == '.'
-    || c == '_'
-    || c == '-'
+  isAscii c && (isAlphaNum c || c == '.' || c == '_' || c == '-')
 
 
 classifyDecodeError :: Bolty.DecodeError -> Text

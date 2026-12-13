@@ -2,7 +2,11 @@ module Test.Otel.IntegrationSpec
   ( integrationSpec
   ) where
 
-import           Control.Exception                            (SomeException, bracket, try)
+import           Control.Concurrent                           (forkIO, newEmptyMVar, putMVar,
+                                                               takeMVar)
+import           Control.Exception                            (SomeException, bracket, finally,
+                                                               throwIO, try)
+import           Control.Monad                                (forM, forM_, replicateM)
 import           Control.Monad.IO.Class                       (liftIO)
 import           Data.Int                                     (Int64)
 import           Data.IORef                                   (newIORef, readIORef, writeIORef)
@@ -10,6 +14,8 @@ import qualified Data.HashMap.Lazy                            as H
 import           Data.Text                                    (Text)
 import qualified Data.Text                                    as T
 import qualified Data.Vector                                  as V
+import           Data.Word                                    (Word16)
+import qualified Network.Socket                               as NS
 
 import           Test.Sandwich
 
@@ -18,31 +24,34 @@ import qualified Database.Bolty                               as Bolty
 import qualified Database.Bolty.Mtl                           as Mtl
 
 import           OpenTelemetry.Attributes                     (lookupAttribute, toAttribute)
-import           OpenTelemetry.Metric.Core                    (InstrumentKind(..),
-                                                               ObservableCallbackHandle(..))
+import           OpenTelemetry.Metric.Core                    (InstrumentKind(..), Meter(..),
+                                                               MeterProvider(..),
+                                                               ObservableCallbackHandle(..),
+                                                               ObservableCounter(..))
 import           OpenTelemetry.Trace.Core                     (SpanStatus(..))
 
-import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentation,
-                                                               BoltyInstrumentationOptions(..),
+import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentationOptions(..),
                                                                defaultBoltyInstrumentationOptions,
                                                                instErrorLogger,
                                                                instPoolEventLogger,
                                                                instQueryLogger,
-                                                               newBoltyInstrumentationWith,
+                                                               newBoltyInstrumentation,
                                                                registerPoolMetrics,
                                                                registerPoolMetricsNamed,
+                                                               registerRoutingPoolMetrics,
                                                                registerRoutingPoolMetricsNamed,
                                                                withQuerySpan)
 
 import           Test.Otel.MockBolt                           (mkFailure, mkLoopbackConfig,
                                                                mkRecord, mkRouteSuccess,
                                                                mkSuccess, withMockBolt)
-import           Test.Otel.Recorder                           (MetricRecorder, RecordedCounter(..),
+import           Test.Otel.Recorder                           (RecordedCounter(..),
                                                                RecordedObs(..), RecordedSpan(..),
-                                                               SpanRecorder, clearMeasurements,
+                                                               clearMeasurements,
                                                                collectObservables, drainEndedSpans,
-                                                               newMetricRecorder, newSpanRecorder,
-                                                               readCounters, readHistograms)
+                                                               mkRecordedInst, newMetricRecorder,
+                                                               newSpanRecorder, readCounters,
+                                                               readHistograms)
 
 
 integrationSpec :: TopSpec
@@ -120,14 +129,14 @@ integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl
     map rsName ended `shouldBe` ["RETURN", "MATCH", "unknown"]
     map rsStatus ended `shouldBe` [Unset, Unset, Error "Neo.ClientError.Statement.SyntaxError"]
 
-  it "registerPoolMetricsNamed isolates multiple pools on the same BoltyInstrumentation with pool.name" $ liftIO $ do
+  it "registerPoolMetricsNamed isolates multiple pools on the same BoltyInstrumentation with pool.name and omits empty names" $ liftIO $ do
     (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
     let handler _ = pure [mkSuccess H.empty]
     withMockBolt handler $ \port -> do
       vc <- mkLoopbackConfig port id
       let pc = Bolty.defaultPoolConfig { Bolty.validationStrategy = Bolty.NeverPing }
       bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \poolA ->
-        bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \poolB ->
+        bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \poolB -> do
           bracket (registerPoolMetricsNamed inst "primary" poolA) unregisterObservableCallback $ \_ ->
             bracket (registerPoolMetricsNamed inst "analytics" poolB) unregisterObservableCallback $ \_ -> do
               Bolty.withConnection poolA $ \_ -> do
@@ -137,6 +146,10 @@ integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl
                     analyticsObs = filter (\o -> lookupAttribute (roAttrs o) "pool.name" == Just (toAttribute ("analytics" :: Text))) obs
                 assertPoolObservables primaryObs   (Just "primary")   1 1
                 assertPoolObservables analyticsObs (Just "analytics") 0 0
+          -- Empty pool name omits pool.name rather than emitting pool.name=""
+          bracket (registerPoolMetricsNamed inst "" poolB) unregisterObservableCallback $ \_ -> do
+            obsEmpty <- collectObservables mr
+            assertPoolObservables obsEmpty Nothing 0 0
 
   it "registerRoutingPoolMetricsNamed preserves monotonic counters across destroyRoutingPool before unregister" $ liftIO $ do
     (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
@@ -206,15 +219,148 @@ integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl
       `shouldBe` map (Just . toAttribute @Text)
         ["validation_failed", "validation_failed", "retries_exhausted"]
 
+  it "records real wire PoolConnectFailed event against a refusing loopback port" $ liftIO $ do
+    (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+    withRefusingPort $ \port -> do
+      vc <- mkLoopbackConfig port id
+      let pc = Bolty.defaultPoolConfig
+            { Bolty.validationStrategy = Bolty.NeverPing
+            , Bolty.poolEventLogger    = Just (instPoolEventLogger inst)
+            }
+      bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \pool -> do
+        r <- try @SomeException (Bolty.withConnection pool (\_ -> pure ()))
+        case r of
+          Left _  -> pure ()
+          Right _ -> expectationFailure "Expected connection refused"
+    ctrs <- readCounters mr
+    -- Both createPool's initial server-hint probe and withConnection's checkout
+    -- hit ECONNREFUSED and fire PoolConnectFailed.
+    map rcName ctrs `shouldBe` replicate 2 "db.client.connection.events"
+    map (\c -> lookupAttribute (rcAttrs c) "db.system") ctrs
+      `shouldBe` replicate 2 (Just (toAttribute ("neo4j" :: Text)))
+    map (\c -> lookupAttribute (rcAttrs c) "event") ctrs
+      `shouldBe` replicate 2 (Just (toAttribute ("connect_failed" :: Text)))
 
-mkRecordedInst
-  :: BoltyInstrumentationOptions
-  -> IO (BoltyInstrumentation, SpanRecorder, MetricRecorder)
-mkRecordedInst opts = do
-  (tp, sr) <- newSpanRecorder
-  (mp, mr) <- newMetricRecorder
-  inst     <- newBoltyInstrumentationWith opts tp mp
-  pure (inst, sr, mr)
+  it "registerRoutingPoolMetrics (unnamed) recovers monotonically after cluster node eviction drops raw counters" $ liftIO $ do
+    (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+    targetPortRef <- newIORef (0 :: Int)
+    let mkHandler (0x01, _) = pure [mkSuccess H.empty]
+        mkHandler (0x6A, _) = pure [mkSuccess H.empty]
+        mkHandler (0x0F, _) = pure [mkSuccess H.empty]
+        mkHandler (0x66, _) = do
+          p <- readIORef targetPortRef
+          pure [mkRouteSuccess 300 "neo4j" ("127.0.0.1:" <> T.pack (show p))]
+        mkHandler _ = pure [mkSuccess H.empty]
+
+    withMockBolt mkHandler $ \portA ->
+      withMockBolt mkHandler $ \portB -> do
+        writeIORef targetPortRef (fromIntegral portA)
+        vc <- mkLoopbackConfig portA id
+        let rpc = Bolty.defaultRoutingPoolConfig
+              { Bolty.poolConfig = Bolty.defaultPoolConfig { Bolty.validationStrategy = Bolty.NeverPing }
+              }
+        bracket (Bolty.createRoutingPool vc rpc) Bolty.destroyRoutingPool $ \rp ->
+          bracket (registerRoutingPoolMetrics inst rp) unregisterObservableCallback $ \_ -> do
+            Bolty.withRoutingConnection rp Bolty.ReadAccess (\_ -> pure ())
+            Bolty.withRoutingConnection rp Bolty.ReadAccess (\_ -> pure ())
+            obs1 <- collectObservables mr
+            assertPoolObservables obs1 Nothing 0 2
+
+            -- Evict portA by routing exclusively to portB; raw counters drop 2 -> 1.
+            writeIORef targetPortRef (fromIntegral portB)
+            Bolty.invalidateRoutingTable rp
+            Bolty.withRoutingConnection rp Bolty.ReadAccess (\_ -> pure ())
+            rawAfterEvict <- Bolty.routingPoolCounters rp
+            rawAfterEvict.pcTotalAcqs `shouldBe` 1
+
+            obsAfterEvict <- collectObservables mr
+            assertPoolObservables obsAfterEvict Nothing 0 2
+
+            -- Next checkout on portB increments raw 1 -> 2; monotonic advances immediately 2 -> 3.
+            Bolty.withRoutingConnection rp Bolty.ReadAccess (\_ -> pure ())
+            rawAfterRecover <- Bolty.routingPoolCounters rp
+            rawAfterRecover.pcTotalAcqs `shouldBe` 2
+
+            obsAfterRecover <- collectObservables mr
+            assertPoolObservables obsAfterRecover Nothing 0 3
+
+  it "linearizes concurrent observable scrapes against concurrent BoltPool checkouts without double-counting" $ liftIO $ do
+    (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+    let handler _ = pure [mkSuccess H.empty]
+    withMockBolt handler $ \port -> do
+      vc <- mkLoopbackConfig port id
+      let pc = Bolty.defaultPoolConfig
+            { Bolty.validationStrategy = Bolty.NeverPing
+            , Bolty.maxConnections     = 4
+            }
+      bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \pool ->
+        bracket (registerPoolMetrics inst pool) unregisterObservableCallback $ \_ -> do
+          workerDones <- forM [1 .. 4 :: Int] $ \_ -> do
+            done <- newEmptyMVar @()
+            _ <- forkIO $
+              forM_ [1 .. 10 :: Int] (\_ -> Bolty.withConnection pool (\_ -> pure ()))
+                `finally` putMVar done ()
+            pure done
+          scraperDones <- forM [1 .. 8 :: Int] $ \_ -> do
+            done <- newEmptyMVar @[Int64]
+            _ <- forkIO $ do
+              vals <- replicateM 15 $ do
+                obs <- collectObservables mr
+                case obs of
+                  [_, oAcqs, _] -> pure (roValue oAcqs)
+                  _             -> pure (-1)
+              putMVar done vals
+            pure done
+          mapM_ takeMVar workerDones
+          scrapedLists <- mapM takeMVar scraperDones
+          forM_ (concat scrapedLists) $ \v -> do
+            (v >= 0 && v <= 40) `shouldBe` True
+          finalObs <- collectObservables mr
+          assertPoolObservables finalObs Nothing 0 40
+
+  it "rolls back earlier observable callbacks when registration fails mid-way" $ liftIO $ do
+    let failOn :: Text -> MeterProvider -> MeterProvider
+        failOn targetName baseMp = baseMp
+          { meterProviderGetMeter = \scope -> do
+              m <- meterProviderGetMeter baseMp scope
+              pure m
+                { meterCreateObservableCounterInt64 = \name mUnit mDesc adv initCbs -> do
+                    ctr <- meterCreateObservableCounterInt64 m name mUnit mDesc adv initCbs
+                    if name == targetName
+                      then pure ctr
+                        { observableCounterRegisterCallback = \_ ->
+                            throwIO (userError ("reg fail: " <> T.unpack name))
+                        }
+                      else pure ctr
+                }
+          }
+    withRefusingPort $ \port -> do
+      vc <- mkLoopbackConfig port id
+      let pc = Bolty.defaultPoolConfig { Bolty.validationStrategy = Bolty.NeverPing }
+      bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \pool -> do
+        forM_ ["db.client.connection.acquisitions", "db.client.connection.wait_time"] $ \failingName -> do
+          (tp, _sr) <- newSpanRecorder
+          (mp, mr)  <- newMetricRecorder
+          inst <- newBoltyInstrumentation tp (failOn failingName mp)
+          r <- try @SomeException (registerPoolMetrics inst pool)
+          case r of
+            Left _  -> pure ()
+            Right _ -> expectationFailure ("Expected registerPoolMetrics to throw on " <> T.unpack failingName)
+          -- Every previously registered callback must have been unregistered on rollback
+          collectObservables mr >>= (`shouldBe` [])
+
+
+-- | Bind an ephemeral loopback TCP socket without calling 'NS.listen' so the
+-- port stays reserved and immediately refuses incoming connections.
+withRefusingPort :: (Word16 -> IO a) -> IO a
+withRefusingPort action =
+  bracket
+    (do sock <- NS.socket NS.AF_INET NS.Stream NS.defaultProtocol
+        NS.bind sock (NS.SockAddrInet 0 (NS.tupleToHostAddress (127, 0, 0, 1)))
+        port <- fromIntegral <$> NS.socketPort sock
+        pure (sock, port))
+    (\(sock, _) -> NS.close sock)
+    (\(_, port) -> action port)
 
 
 assertPoolObservables :: [RecordedObs] -> Maybe Text -> Int64 -> Int64 -> IO ()

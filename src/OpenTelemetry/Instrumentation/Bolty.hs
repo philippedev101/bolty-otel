@@ -20,6 +20,42 @@
 -- Depends on @hs-opentelemetry-api@ only; the host owns provider construction
 -- (@hs-opentelemetry-sdk@ + OTLP exporter for production, noop or recording
 -- providers for tests).
+--
+-- ==== Quick start
+--
+-- @
+-- import Control.Exception (bracket)
+-- import Data.Default (def)
+-- import Validation (Validation(..))
+-- import qualified Database.Bolty as Bolty
+-- import OpenTelemetry.Instrumentation.Bolty
+--   ( ObservableCallbackHandle(..)
+--   , instErrorLogger
+--   , instPoolEventLogger
+--   , instQueryLogger
+--   , newBoltyInstrumentation
+--   , registerPoolMetrics
+--   )
+--
+-- main :: IO ()
+-- main = do
+--   inst <- newBoltyInstrumentation tracerProvider meterProvider
+--   let cfg = (def :: Bolty.Config)
+--         { Bolty.host             = \"127.0.0.1\"
+--         , Bolty.scheme           = Bolty.Basic \"neo4j\" \"password\"
+--         , Bolty.queryLogger      = Just (instQueryLogger inst)
+--         , Bolty.queryErrorLogger = Just (instErrorLogger inst)
+--         }
+--       poolCfg = Bolty.defaultPoolConfig
+--         { Bolty.poolEventLogger = Just (instPoolEventLogger inst) }
+--   vc <- case Bolty.validateConfig cfg of
+--     Success v -> pure v
+--     Failure e -> fail (show e)
+--   bracket (Bolty.createPool vc poolCfg) Bolty.destroyPool $ \\pool ->
+--     bracket (registerPoolMetrics inst pool) unregisterObservableCallback $ \\_ ->
+--       Bolty.withConnection pool $ \\conn ->
+--         Bolty.runBolt conn (Bolty.execute \"RETURN 1\" mempty)
+-- @
 module OpenTelemetry.Instrumentation.Bolty
   ( -- * Constructing the instrumentation
     BoltyInstrumentation
@@ -261,15 +297,17 @@ newBoltyInstrumentationWith opts tp mp = do
 --
 -- Records the four success-path histograms labelled with @db.system=\"neo4j\"@
 -- and @db.operation=\<leading clause\>@. When 'bioEmitCallbackSpans' is
--- 'True', also emits a @Client@-kind span nested under the ambient trace
--- context, backdated by @qlClientTime@ so its start\/end timestamps match the
--- Bolt round-trip duration. The span carries @db.statement@ (redacted and
--- length-capped), @db.query.fingerprint@, @db.neo4j.rows@, optional sorted
+-- 'True' and tracing is enabled ('tracerIsEnabled'), also emits a
+-- @Client@-kind span nested under the ambient trace context, backdated by
+-- @qlClientTime@ so its start\/end timestamps match the Bolt round-trip
+-- duration. The span carries @db.statement@ (redacted and length-capped),
+-- @db.query.fingerprint@, @db.neo4j.rows@, optional sorted
 -- @db.neo4j.param_keys@ (key names only, never values), and optional
 -- @db.namespace@ (from t'Database.Bolty.QueryMeta'\'s @db@).
 --
--- Synchronous exceptions from the configured OTel provider are swallowed so
--- observability issues can never abort an already-succeeded query;
+-- Metric recording and span emission are guarded independently against
+-- synchronous provider exceptions so observability issues can never abort an
+-- already-succeeded query or suppress one signal when the other fails;
 -- asynchronous exceptions still propagate.
 instQueryLogger :: BoltyInstrumentation -> Bolty.QueryLog -> Bolty.QueryMeta -> IO ()
 instQueryLogger inst ql meta = do
@@ -391,7 +429,14 @@ instPoolEventLogger inst ev = swallowSync $
 -- @db.error.type@ without setting 'Error' status, and 'ErrorException'
 -- (default) adds @db.error.type@ and sets span status to @Error errType@ via
 -- 'OpenTelemetry.Instrumentation.Bolty.Internal.classifyErrorType' (never
--- @displayException@).
+-- @displayException@). Any additional attributes returned by a host
+-- t'OpenTelemetry.Trace.Core.ExceptionHandler' are forwarded onto the span.
+--
+-- Synchronous exceptions raised by the host OTel provider during span release
+-- ('resolveException', attribute\/status recording, or 'endSpan') are
+-- swallowed so successful results and real database errors are never masked;
+-- asynchronous exceptions still propagate and the ambient context is always
+-- detached.
 withQuerySpan
   :: (MonadIO m, MonadMask m)
   => BoltyInstrumentation
@@ -416,15 +461,11 @@ withQuerySpan inst cypher action = do
             ExitCaseException exc ->
               case resolveException (biTracer inst) exc of
                 ExceptionResponse IgnoredException _ -> pure ()
-                ExceptionResponse RecordedException extraAttrs -> do
+                ExceptionResponse cls extraAttrs -> do
                   let errType = Internal.classifyErrorType exc
                   OTel.addAttribute sp ("db.error.type" :: Text) errType
                   unless (H.null extraAttrs) (OTel.addAttributes sp extraAttrs)
-                ExceptionResponse ErrorException extraAttrs -> do
-                  let errType = Internal.classifyErrorType exc
-                  OTel.addAttribute sp ("db.error.type" :: Text) errType
-                  unless (H.null extraAttrs) (OTel.addAttributes sp extraAttrs)
-                  setStatus sp (Error errType)
+                  when (cls == ErrorException) (setStatus sp (Error errType))
             ExitCaseSuccess _ -> pure ()
             ExitCaseAbort     -> pure ()
       swallowSync recordErr
@@ -652,26 +693,23 @@ mkAttrs :: AttrsBuilder -> Attributes
 mkAttrs = addAttributesFromBuilder defaultAttributeLimits emptyAttributes
 
 
+mkOpAttrs :: Text -> Attributes
+mkOpAttrs op = mkAttrs $
+     attr "db.system" ("neo4j" :: Text)
+  <> attr "db.operation" op
+
+
 -- | Pre-allocated attribute sets for all known leading Cypher clauses plus
 -- @\"unknown\"@, avoiding per-query allocation on the success hot path.
 opAttrsTable :: H.HashMap Text Attributes
 opAttrsTable = H.fromList
-  [ (op, buildOpAttrs op)
+  [ (op, mkOpAttrs op)
   | op <- "unknown" : HS.toList Internal.knownLeadingClauses
   ]
-  where
-    buildOpAttrs :: Text -> Attributes
-    buildOpAttrs op = mkAttrs $
-         attr "db.system" ("neo4j" :: Text)
-      <> attr "db.operation" op
 
 
 opAttrsExplicit :: Text -> Attributes
-opAttrsExplicit op = H.lookupDefault fallback op opAttrsTable
-  where
-    fallback = mkAttrs $
-         attr "db.system" ("neo4j" :: Text)
-      <> attr "db.operation" op
+opAttrsExplicit op = H.lookupDefault (mkOpAttrs op) op opAttrsTable
 
 
 opErrorAttrs :: Text -> Text -> Attributes

@@ -7,6 +7,7 @@ import           Control.Exception                            (AsyncException(..
 import           Control.Monad                                (forM_)
 import           Control.Monad.Except                         (ExceptT, runExceptT, throwError)
 import           Control.Monad.IO.Class                       (liftIO)
+import           Data.Char                                    (isHexDigit, isUpper)
 import           Data.Int                                     (Int64)
 import           Data.IORef                                   (modifyIORef', newIORef, readIORef,
                                                                writeIORef)
@@ -38,6 +39,7 @@ import           OpenTelemetry.Metric.Core                    (AdvisoryParameter
 import           OpenTelemetry.Processor.Span                 (FlushResult(..), ShutdownResult(..),
                                                                SpanProcessor(..))
 import           OpenTelemetry.Trace.Core                     (ExceptionClassification(..),
+                                                               ExceptionHandler,
                                                                ExceptionResponse(..),
                                                                InstrumentationLibrary(..),
                                                                SpanContext(..), SpanKind(..),
@@ -46,8 +48,7 @@ import           OpenTelemetry.Trace.Core                     (ExceptionClassifi
                                                                createTracerProvider,
                                                                emptyTracerProviderOptions)
 
-import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentation,
-                                                               BoltyInstrumentationOptions(..),
+import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentationOptions(..),
                                                                defaultBoltyInstrumentationOptions,
                                                                instErrorLogger,
                                                                instPoolEventLogger,
@@ -58,14 +59,15 @@ import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentat
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 
 import           Test.Otel.IntegrationSpec                    (integrationSpec)
-import           Test.Otel.Recorder                           (MetricRecorder, RecordedCounter(..),
+import           Test.Otel.Recorder                           (RecordedCounter(..),
                                                                RecordedHist(..),
                                                                RecordedInstrument(..),
-                                                               RecordedSpan(..), SpanRecorder,
+                                                               RecordedSpan(..),
                                                                drainEndedSpans, drainStartedSpans,
-                                                               newMetricRecorder, newSpanRecorder,
-                                                               newSpanRecorderWith, readCounters,
-                                                               readHistograms, readInstruments)
+                                                               mkRecordedInst, newMetricRecorder,
+                                                               newSpanRecorder, newSpanRecorderWith,
+                                                               readCounters, readHistograms,
+                                                               readInstruments)
 
 
 type CustomAppError :: Type
@@ -114,13 +116,21 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
 
 normalizeSpec :: TopSpec
 normalizeSpec = describe "normalize" $ do
-  it "redacts single-quoted and double-quoted string literals with escapes" $ do
+  it "redacts single-quoted and double-quoted string literals with escapes, multiline, unclosed quotes, and regex =~" $ do
     Internal.normalize "MATCH (n {name: 'alice'}) RETURN n"
       `shouldBe` "MATCH (n {name: ?}) RETURN n"
     Internal.normalize "MATCH (n {name: \"alice\"}) RETURN n"
       `shouldBe` "MATCH (n {name: ?}) RETURN n"
     Internal.normalize "RETURN 'hello\\'world', \"a\\\\b\\\"c\""
       `shouldBe` "RETURN ?, ?"
+    Internal.normalize "RETURN 'line1\nsecret line2'"
+      `shouldBe` "RETURN ?"
+    Internal.normalize "MATCH (n) WHERE n.email =~ '.*@secret.com' RETURN n"
+      `shouldBe` "MATCH (n) WHERE n.email =~ ? RETURN n"
+    Internal.normalize "MATCH (n) WHERE n.x = 'unclosed secret"
+      `shouldBe` "MATCH (n) WHERE n.x = ?"
+    Internal.normalize "MATCH (n) WHERE n.x = \"unclosed secret"
+      `shouldBe` "MATCH (n) WHERE n.x = ?"
 
   it "redacts integers, decimals, scientific notation, leading-dot floats, hex, octal, and underscores" $ do
     Internal.normalize "MATCH (n {age: 25, ratio: 3.14}) RETURN n"
@@ -168,9 +178,11 @@ normalizeSpec = describe "normalize" $ do
     Internal.normalize "/* only comment */"
       `shouldBe` ""
 
-  it "preserves backtick-quoted identifiers (including doubled backticks and internal spaces), $params, and identifier digits" $ do
+  it "preserves backtick-quoted identifiers (including doubled backticks, internal spaces, and unclosed backticks), $params, and identifier digits" $ do
     Internal.normalize "MATCH (n:`My   'label' 123`) WHERE n.`a``b` = $userId RETURN n1.x42, a0x10"
       `shouldBe` "MATCH (n:`My   'label' 123`) WHERE n.`a``b` = $userId RETURN n1.x42, a0x10"
+    Internal.normalize "MATCH (n:`unclosed"
+      `shouldBe` "MATCH (n:`unclosed"
 
   it "collapses whitespace runs, trims edges, is idempotent, and distinguishes structure" $ do
     Internal.normalize "   MATCH    (n)\n\tRETURN\n  n   "
@@ -297,13 +309,17 @@ classifyErrorTypeSpec = describe "classifyErrorType" $ do
 fingerprintAndBucketsSpec :: TopSpec
 fingerprintAndBucketsSpec = describe "fingerprint and bucket layouts" $ do
   it "produces a 12-char lowercase hex SHA-256 fingerprint invariant to literals, whitespace, and comments" $ do
-    let fp = Internal.fingerprint "MATCH (n {age: 25}) RETURN n"
+    let q  = "MATCH (n:User {age: 25}) RETURN n"
+        fp = Internal.fingerprint q
     T.length fp `shouldBe` 12
-    T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) fp `shouldBe` True
-    Internal.fingerprint "/* comment */ MATCH   (n {age: -99})\n  RETURN n" `shouldBe` fp
+    T.all (\c -> isHexDigit c && not (isUpper c)) fp `shouldBe` True
+    fp `shouldBe` "0596555679e2"
+    Internal.fingerprintNormalized (Internal.normalize q) `shouldBe` fp
+    Internal.fingerprint "/* comment */ MATCH   (n:User {age: -99})\n  RETURN n" `shouldBe` fp
     (Internal.fingerprint "MATCH (n) RETURN n" /= Internal.fingerprint "MATCH (n) RETURN n.name")
       `shouldBe` True
-    Internal.fingerprint "" `shouldBe` Internal.fingerprint ""
+    Internal.fingerprint "" `shouldBe` "e3b0c44298fc"
+    Internal.fingerprintNormalized "" `shouldBe` "e3b0c44298fc"
 
   it "latency buckets have 12 strictly increasing boundaries starting below 1ms" $ do
     length Internal.defaultLatencyBucketsMs `shouldBe` 12
@@ -562,19 +578,38 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
     readCounters mrRec   >>= (\cs -> length cs `shouldBe` 1)
 
     instAsync <- newBoltyInstrumentation tp (throwingMp (toException ThreadKilled))
-    r <- try @AsyncException $
+    rQ <- try @AsyncException $
       instQueryLogger instAsync (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta
-    r `shouldBe` Left ThreadKilled
+    rQ `shouldBe` Left ThreadKilled
+    rE <- try @AsyncException $
+      instErrorLogger instAsync (Bolty.QueryErrorLog "RETURN 1" H.empty 1.0 (toException (Bolty.TimeOut "x")))
+    rE `shouldBe` Left ThreadKilled
+    rP <- try @AsyncException $
+      instPoolEventLogger instAsync Bolty.PoolValidationFailed
+    rP `shouldBe` Left ThreadKilled
+
+  it "instErrorLogger swallows synchronous ExceptionHandler errors (still recording metrics) and propagates async" $ liftIO $ do
+    let optsSync = emptyTracerProviderOptions
+          { tracerProviderOptionsExceptionHandlers = [\ _ -> error "broken exception handler"]
+          }
+        optsAsync = emptyTracerProviderOptions
+          { tracerProviderOptionsExceptionHandlers = [\ _ -> throw ThreadKilled]
+          }
+    (tpSync, _srSync) <- newSpanRecorderWith optsSync
+    (mpSync, mrSync)  <- newMetricRecorder
+    instSync <- newBoltyInstrumentation tpSync mpSync
+    instErrorLogger instSync (Bolty.QueryErrorLog "CREATE (n)" H.empty 2.5 (toException (Bolty.TimeOut "x")))
+    readHistograms mrSync >>= (\hs -> length hs `shouldBe` 1)
+    readCounters mrSync   >>= (\cs -> length cs `shouldBe` 1)
+
+    (tpAsync, _srAsync) <- newSpanRecorderWith optsAsync
+    instAsync <- newBoltyInstrumentation tpAsync noopMeterProvider
+    rAsync <- try @AsyncException $
+      instErrorLogger instAsync (Bolty.QueryErrorLog "CREATE (n)" H.empty 1.0 (toException (Bolty.TimeOut "x")))
+    rAsync `shouldBe` Left ThreadKilled
 
   it "instErrorLogger honors TracerProvider ExceptionHandler and forwards exceptionAdditionalAttributes" $ liftIO $ do
-    let handler exc
-          | Just IgnoredAppError  <- fromException exc = Just (ExceptionResponse IgnoredException H.empty)
-          | Just RecordedAppError <- fromException exc =
-              Just (ExceptionResponse RecordedException (H.singleton "app.kind" (toAttribute ("recorded" :: Text))))
-          | Just (CustomAppError _) <- fromException exc =
-              Just (ExceptionResponse ErrorException (H.singleton "app.retryable" (toAttribute True)))
-          | otherwise = Nothing
-        opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [handler] }
+    let opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [testExceptionHandler] }
     (tp, sr) <- newSpanRecorderWith opts
     (mp, _mr) <- newMetricRecorder
     inst <- newBoltyInstrumentation tp mp
@@ -651,14 +686,7 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
       _ -> expectationFailure "Expected 1 error span"
 
   it "honors TracerProvider ExceptionHandler (IgnoredException, RecordedException, and exceptionAdditionalAttributes)" $ liftIO $ do
-    let handler exc
-          | Just IgnoredAppError  <- fromException exc = Just (ExceptionResponse IgnoredException H.empty)
-          | Just RecordedAppError <- fromException exc =
-              Just (ExceptionResponse RecordedException (H.singleton "app.kind" (toAttribute ("recorded" :: Text))))
-          | Just (CustomAppError _) <- fromException exc =
-              Just (ExceptionResponse ErrorException (H.singleton "app.retryable" (toAttribute True)))
-          | otherwise = Nothing
-        opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [handler] }
+    let opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [testExceptionHandler] }
     (tp, sr) <- newSpanRecorderWith opts
     (mp, _mr) <- newMetricRecorder
     inst <- newBoltyInstrumentationWith
@@ -761,14 +789,14 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
 -- Helpers
 -- ---------------------------------------------------------------------------
 
-mkRecordedInst
-  :: BoltyInstrumentationOptions
-  -> IO (BoltyInstrumentation, SpanRecorder, MetricRecorder)
-mkRecordedInst opts = do
-  (tp, sr) <- newSpanRecorder
-  (mp, mr) <- newMetricRecorder
-  inst     <- newBoltyInstrumentationWith opts tp mp
-  pure (inst, sr, mr)
+testExceptionHandler :: ExceptionHandler
+testExceptionHandler exc
+  | Just IgnoredAppError  <- fromException exc = Just (ExceptionResponse IgnoredException H.empty)
+  | Just RecordedAppError <- fromException exc =
+      Just (ExceptionResponse RecordedException (H.singleton "app.kind" (toAttribute ("recorded" :: Text))))
+  | Just (CustomAppError _) <- fromException exc =
+      Just (ExceptionResponse ErrorException (H.singleton "app.retryable" (toAttribute True)))
+  | otherwise = Nothing
 
 
 expectNoCodeAttributes :: Attributes -> IO ()

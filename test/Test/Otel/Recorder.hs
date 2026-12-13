@@ -18,30 +18,38 @@ module Test.Otel.Recorder
   , readCounters
   , collectObservables
   , clearMeasurements
+  , mkRecordedInst
   ) where
 
-import           Data.Int                      (Int64)
-import           Data.IORef                    (IORef, atomicModifyIORef', newIORef, readIORef,
-                                                writeIORef)
-import           Data.Kind                     (Type)
-import           Data.Text                     (Text)
-import           Data.Traversable              (for)
-import           Data.Word                     (Word64)
+import           Data.Int                             (Int64)
+import           Data.IORef                           (IORef, atomicModifyIORef', newIORef,
+                                                       readIORef, writeIORef)
+import           Data.Kind                            (Type)
+import           Data.Text                            (Text)
+import           Data.Traversable                     (for)
+import           Data.Word                            (Word64)
 
-import           OpenTelemetry.Attributes      (Attributes)
-import           OpenTelemetry.Common          (OptionalTimestamp(..), timestampToNanoseconds)
-import           OpenTelemetry.Metric.Core     (AdvisoryParameters, Counter(..), Histogram(..),
-                                                InstrumentKind(..), Meter(..), MeterProvider(..),
-                                                ObservableCallbackHandle(..), ObservableCounter(..),
-                                                ObservableGauge(..), ObservableResult(..),
-                                                noopMeter)
-import           OpenTelemetry.Processor.Span  (FlushResult(..), ShutdownResult(..),
-                                                SpanProcessor(..))
-import           OpenTelemetry.Trace.Core      (ImmutableSpan(..), InstrumentationLibrary,
-                                                SpanContext, SpanHot(..), SpanKind, SpanStatus,
-                                                TracerProvider, TracerProviderOptions,
-                                                createTracerProvider, emptyTracerProviderOptions,
-                                                getSpanContext, tracerName)
+import           OpenTelemetry.Attributes             (Attributes)
+import           OpenTelemetry.Common                 (optionalTimestampToMaybe,
+                                                       timestampToNanoseconds)
+import           OpenTelemetry.Metric.Core            (AdvisoryParameters, Counter(..),
+                                                       Histogram(..), InstrumentKind(..),
+                                                       Meter(..), MeterProvider(..),
+                                                       ObservableCallbackHandle(..),
+                                                       ObservableCounter(..), ObservableGauge(..),
+                                                       ObservableResult(..), noopMeter)
+import           OpenTelemetry.Processor.Span         (FlushResult(..), ShutdownResult(..),
+                                                       SpanProcessor(..))
+import           OpenTelemetry.Trace.Core             (ImmutableSpan(..), InstrumentationLibrary,
+                                                       SpanContext, SpanHot(..), SpanKind,
+                                                       SpanStatus, TracerProvider,
+                                                       TracerProviderOptions, createTracerProvider,
+                                                       emptyTracerProviderOptions, getSpanContext,
+                                                       tracerName)
+
+import           OpenTelemetry.Instrumentation.Bolty  (BoltyInstrumentation,
+                                                       BoltyInstrumentationOptions,
+                                                       newBoltyInstrumentationWith)
 
 
 -- | Snapshot of a span captured either at @onStart@ or @onEnd@.
@@ -82,9 +90,7 @@ newSpanRecorderWith opts = do
   let snap imm = do
         hot <- readIORef (spanHot imm)
         mParent <- for (spanParent imm) getSpanContext
-        let endNs = case hotEnd hot of
-              NoTimestamp      -> Nothing
-              SomeTimestamp ns -> Just ns
+        let endNs = timestampToNanoseconds <$> optionalTimestampToMaybe (hotEnd hot)
         pure RecordedSpan
           { rsScope      = tracerName (spanTracer imm)
           , rsName       = hotName hot
@@ -276,3 +282,15 @@ collectObservables mr = do
   mapM_ (\cb -> rcbFn cb (ObservableResult $ \val attrs ->
     atomicModifyIORef' outRef (\xs -> (xs <> [RecordedObs (rcbKind cb) (rcbName cb) val attrs], ())))) cbs
   readIORef outRef
+
+
+-- | Construct a 'BoltyInstrumentation' backed by fresh recording span and
+-- metric providers.
+mkRecordedInst
+  :: BoltyInstrumentationOptions
+  -> IO (BoltyInstrumentation, SpanRecorder, MetricRecorder)
+mkRecordedInst opts = do
+  (tp, sr) <- newSpanRecorder
+  (mp, mr) <- newMetricRecorder
+  inst     <- newBoltyInstrumentationWith opts tp mp
+  pure (inst, sr, mr)
