@@ -104,16 +104,18 @@ withMockBolt handler action = do
   bracket acquire release $ \(_, port, _, _) -> action port
   where
     acceptLoop listenSock clientsRef = do
-      r <- try @SomeException (NS.accept listenSock)
-      case r of
-        Left _ -> pure ()
-        Right (clientSock, _) -> do
-          doneVar <- newEmptyMVar
-          tid <- mask_ $ forkIOWithUnmask $ \unmask ->
-            unmask (serveClient clientSock)
-              `finally` (void (try @SomeException (NS.close clientSock)) `finally` putMVar doneVar ())
-          atomicModifyIORef' clientsRef (\cs -> ((tid, doneVar) : cs, ()))
-          acceptLoop listenSock clientsRef
+      keepGoing <- mask_ $ do
+        r <- try @SomeException (NS.accept listenSock)
+        case r of
+          Left _ -> pure False
+          Right (clientSock, _) -> do
+            doneVar <- newEmptyMVar
+            tid <- forkIOWithUnmask $ \unmask ->
+              unmask (serveClient clientSock)
+                `finally` (void (try @SomeException (NS.close clientSock)) `finally` putMVar doneVar ())
+            atomicModifyIORef' clientsRef (\cs -> ((tid, doneVar) : cs, ()))
+            pure True
+      if keepGoing then acceptLoop listenSock clientsRef else pure ()
 
     serveClient sock = do
       mHs <- recvExact sock 20

@@ -85,6 +85,7 @@ test-suite bolty-otel-test
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
+      Test.Otel.IntegrationSpec
       Test.Otel.MockBolt
       Test.Otel.Recorder
       Paths_bolty_otel

@@ -4,6 +4,7 @@ module Test.Otel.Recorder
   ( RecordedSpan(..)
   , SpanRecorder
   , newSpanRecorder
+  , newSpanRecorderWith
   , drainStartedSpans
   , drainEndedSpans
   , RecordedInstrument(..)
@@ -25,8 +26,10 @@ import           Data.IORef                    (IORef, atomicModifyIORef', newIO
 import           Data.Kind                     (Type)
 import           Data.Text                     (Text)
 import           Data.Traversable              (for)
+import           Data.Word                     (Word64)
 
 import           OpenTelemetry.Attributes      (Attributes)
+import           OpenTelemetry.Common          (OptionalTimestamp(..), timestampToNanoseconds)
 import           OpenTelemetry.Metric.Core     (AdvisoryParameters, Counter(..), Histogram(..),
                                                 InstrumentKind(..), Meter(..), MeterProvider(..),
                                                 ObservableCallbackHandle(..), ObservableCounter(..),
@@ -36,9 +39,9 @@ import           OpenTelemetry.Processor.Span  (FlushResult(..), ShutdownResult(
                                                 SpanProcessor(..))
 import           OpenTelemetry.Trace.Core      (ImmutableSpan(..), InstrumentationLibrary,
                                                 SpanContext, SpanHot(..), SpanKind, SpanStatus,
-                                                TracerProvider, createTracerProvider,
-                                                emptyTracerProviderOptions, getSpanContext,
-                                                tracerName)
+                                                TracerProvider, TracerProviderOptions,
+                                                createTracerProvider, emptyTracerProviderOptions,
+                                                getSpanContext, tracerName)
 
 
 -- | Snapshot of a span captured either at @onStart@ or @onEnd@.
@@ -51,6 +54,8 @@ data RecordedSpan = RecordedSpan
   , rsAttributes   :: !Attributes
   , rsContext      :: !SpanContext
   , rsParentCtx    :: !(Maybe SpanContext)
+  , rsStartNs      :: !Word64
+  , rsEndNs        :: !(Maybe Word64)
   }
   deriving stock (Show, Eq)
 
@@ -65,12 +70,21 @@ data SpanRecorder = SpanRecorder
 
 -- | Create a 'TracerProvider' wired to an in-memory recording 'SpanProcessor'.
 newSpanRecorder :: IO (TracerProvider, SpanRecorder)
-newSpanRecorder = do
+newSpanRecorder = newSpanRecorderWith emptyTracerProviderOptions
+
+
+-- | Like 'newSpanRecorder', but accepts custom 'TracerProviderOptions' (for
+-- example to register custom 'OpenTelemetry.Trace.Core.ExceptionHandler's).
+newSpanRecorderWith :: TracerProviderOptions -> IO (TracerProvider, SpanRecorder)
+newSpanRecorderWith opts = do
   startedRef <- newIORef []
   endedRef   <- newIORef []
   let snap imm = do
         hot <- readIORef (spanHot imm)
         mParent <- for (spanParent imm) getSpanContext
+        let endNs = case hotEnd hot of
+              NoTimestamp      -> Nothing
+              SomeTimestamp ns -> Just ns
         pure RecordedSpan
           { rsScope      = tracerName (spanTracer imm)
           , rsName       = hotName hot
@@ -79,6 +93,8 @@ newSpanRecorder = do
           , rsAttributes = hotAttributes hot
           , rsContext    = spanContext imm
           , rsParentCtx  = mParent
+          , rsStartNs    = timestampToNanoseconds (spanStart imm)
+          , rsEndNs      = endNs
           }
       proc = SpanProcessor
         { spanProcessorOnStart = \imm _ -> do
@@ -90,7 +106,7 @@ newSpanRecorder = do
         , spanProcessorShutdown = pure ShutdownSuccess
         , spanProcessorForceFlush = pure FlushSuccess
         }
-  tp <- createTracerProvider [proc] emptyTracerProviderOptions
+  tp <- createTracerProvider [proc] opts
   pure (tp, SpanRecorder startedRef endedRef)
 
 

@@ -5,9 +5,17 @@
 -- bolty's t'Database.Bolty.Config' fields (@queryLogger@ on the success path and
 -- @queryErrorLogger@ on the error path, including streaming queries from
 -- @bolty-streamly@ and transaction control failures) and t'Database.Bolty.PoolConfig'\'s
--- @poolEventLogger@. 'registerPoolMetrics' and 'registerRoutingPoolMetrics'
--- wire observable pool gauges\/counters to a t'Database.Bolty.BoltPool' or
+-- @poolEventLogger@. 'registerPoolMetrics', 'registerPoolMetricsNamed',
+-- 'registerRoutingPoolMetrics', and 'registerRoutingPoolMetricsNamed' wire
+-- observable pool gauges\/counters to a t'Database.Bolty.BoltPool' or
 -- t'Database.Bolty.RoutingPool'.
+--
+-- Callback spans emitted by 'instQueryLogger' and 'instErrorLogger' are
+-- backdated using bolty's measured @qlClientTime@ \/ @qelClientTime@ so they
+-- display accurate waterfall durations without requiring call-site wrapping or
+-- @IOE@ in pure @Bolty :> es@ stacks. Use 'withQuerySpan' when you additionally
+-- need the Neo4j query span attached as the active ambient parent span while
+-- downstream work runs (for example inside a @bolty-streamly@ bracketed stream).
 --
 -- Depends on @hs-opentelemetry-api@ only; the host owns provider construction
 -- (@hs-opentelemetry-sdk@ + OTLP exporter for production, noop or recording
@@ -26,8 +34,10 @@ module OpenTelemetry.Instrumentation.Bolty
     -- * Pool observable instruments
   , ObservableCallbackHandle(..)
   , registerPoolMetrics
+  , registerPoolMetricsNamed
   , registerRoutingPoolMetrics
-    -- * Span-bracketing variant for real waterfall timing
+  , registerRoutingPoolMetricsNamed
+    -- * Active-span bracketing variant
   , withQuerySpan
     -- * Re-exports for convenience
   , Internal.leadingClause
@@ -38,13 +48,17 @@ module OpenTelemetry.Instrumentation.Bolty
   , Internal.defaultRowBuckets
   ) where
 
-import           Control.Exception                (bracket, finally, mask_, onException)
-import           Control.Monad                    (when)
+import           Control.Exception                (SomeAsyncException, SomeException, catch,
+                                                   finally, fromException, mask_, onException,
+                                                   throwIO)
+import           Control.Monad                    (unless, when)
 import           Control.Monad.Catch              (ExitCase(..), MonadMask)
 import qualified Control.Monad.Catch              as MC
 import           Control.Monad.IO.Class           (MonadIO, liftIO)
 import qualified Data.HashMap.Lazy                as H
+import qualified Data.HashSet                     as HS
 import           Data.Int                         (Int64)
+import           Data.IORef                       (IORef, atomicModifyIORef', newIORef)
 import           Data.Kind                        (Type)
 import qualified Data.List                        as L
 import           Data.Text                        (Text)
@@ -56,6 +70,7 @@ import qualified Database.Bolty                   as Bolty
 import           OpenTelemetry.Attributes         (Attributes, AttrsBuilder, addAttributesFromBuilder,
                                                    attr, buildAttrs, defaultAttributeLimits,
                                                    emptyAttributes, optAttr)
+import           OpenTelemetry.Common             (Timestamp(..), timestampToNanoseconds)
 import qualified OpenTelemetry.Context            as OTelCtx
 import qualified OpenTelemetry.Context.ThreadLocal as Ctx
 import           OpenTelemetry.Metric.Core        (AdvisoryParameters(..), Counter(..),
@@ -64,14 +79,34 @@ import           OpenTelemetry.Metric.Core        (AdvisoryParameters(..), Count
                                                    ObservableCounter(..), ObservableGauge(..),
                                                    ObservableResult(..), defaultAdvisoryParameters,
                                                    getMeter)
-import           OpenTelemetry.Trace.Core         (InstrumentationLibrary(..), SpanArguments(..),
+import           OpenTelemetry.Trace.Core         (ExceptionClassification(..),
+                                                   ExceptionResponse(..),
+                                                   InstrumentationLibrary(..), SpanArguments(..),
                                                    SpanKind(..), SpanStatus(..), Tracer,
                                                    TracerProvider, createSpanWithoutCallStack,
-                                                   defaultSpanArguments, endSpan, getTracer,
-                                                   setStatus, tracerOptions)
+                                                   defaultSpanArguments, endSpan, getTimestamp,
+                                                   getTracer, resolveException, setStatus,
+                                                   tracerOptions)
 import qualified OpenTelemetry.Trace.Core         as OTel
 
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
+
+
+-- | Maximum number of characters exported in the @db.statement@ span attribute.
+-- 'Internal.fingerprintNormalized' is still computed over the full normalized
+-- statement so query fingerprints remain exact regardless of statement length.
+maxStatementLength :: Int
+maxStatementLength = 4096
+
+
+-- | Maximum number of parameter key names exported in @db.neo4j.param_keys@.
+maxParamKeys :: Int
+maxParamKeys = 64
+
+
+-- | Maximum length of each exported parameter key name.
+maxParamKeyLength :: Int
+maxParamKeyLength = 128
 
 
 -- | All OTel instruments and the tracer required to instrument @bolty@.
@@ -79,7 +114,6 @@ import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 type BoltyInstrumentation :: Type
 data BoltyInstrumentation = BoltyInstrumentation
   { biTracer             :: !Tracer
-  , biMeter              :: !Meter
   , biDurationHist       :: !Histogram
   , biServerFirstHist    :: !Histogram
   , biServerLastHist     :: !Histogram
@@ -99,16 +133,15 @@ type BoltyInstrumentationOptions :: Type
 data BoltyInstrumentationOptions = BoltyInstrumentationOptions
   { bioEmitCallbackSpans :: !Bool
   -- ^ When 'True' (default), 'instQueryLogger' and 'instErrorLogger' emit a
-  -- @Client@-kind span at callback time. Because the callback runs after the
-  -- query completes, callback spans have near-zero duration and latency lives
-  -- in the duration histogram. Set to 'False' when bracketing queries with
-  -- 'withQuerySpan' (which produces real-timing spans) so each query produces
-  -- one span instead of two.
+  -- @Client@-kind span backdated by bolty's measured client round-trip time
+  -- (@qlClientTime@ \/ @qelClientTime@) so traces show accurate waterfall
+  -- durations automatically. Set to 'False' if you bracket every query with
+  -- 'withQuerySpan' so each query produces one span instead of two.
   }
   deriving stock (Show, Eq)
 
 
--- | Default options: emit callback spans (@bioEmitCallbackSpans = True@).
+-- | Default options: emit backdated callback spans (@bioEmitCallbackSpans = True@).
 defaultBoltyInstrumentationOptions :: BoltyInstrumentationOptions
 defaultBoltyInstrumentationOptions = BoltyInstrumentationOptions
   { bioEmitCallbackSpans = True
@@ -210,7 +243,6 @@ newBoltyInstrumentationWith opts tp mp = do
 
   pure BoltyInstrumentation
     { biTracer             = tracer
-    , biMeter              = meter
     , biDurationHist       = duration
     , biServerFirstHist    = serverFirst
     , biServerLastHist     = serverLast
@@ -229,16 +261,17 @@ newBoltyInstrumentationWith opts tp mp = do
 -- Records the four success-path histograms labelled with @db.system=\"neo4j\"@
 -- and @db.operation=\<leading clause\>@. When 'bioEmitCallbackSpans' is
 -- 'True', also emits a @Client@-kind span nested under the ambient trace
--- context carrying @db.statement@ (redacted), @db.query.fingerprint@,
--- @db.neo4j.rows@, optional @db.neo4j.param_keys@ (sorted key names only,
--- never values), and optional @db.namespace@ (from t'Database.Bolty.QueryMeta'\'s @db@).
+-- context, backdated by @qlClientTime@ so its start\/end timestamps match the
+-- Bolt round-trip duration. The span carries @db.statement@ (redacted and
+-- length-capped), @db.query.fingerprint@, @db.neo4j.rows@, optional sorted
+-- @db.neo4j.param_keys@ (key names only, never values), and optional
+-- @db.namespace@ (from t'Database.Bolty.QueryMeta'\'s @db@).
 --
--- Because the callback runs after the query completes, callback spans have
--- near-zero duration while latency lives in @db.client.operation.duration@.
--- For real-timing waterfall spans, disable callback spans
--- (@bioEmitCallbackSpans = False@) and wrap queries with 'withQuerySpan'.
+-- Synchronous exceptions from the configured OTel provider are swallowed so
+-- observability issues can never abort an already-succeeded query;
+-- asynchronous exceptions still propagate.
 instQueryLogger :: BoltyInstrumentation -> Bolty.QueryLog -> Bolty.QueryMeta -> IO ()
-instQueryLogger inst ql meta = do
+instQueryLogger inst ql meta = swallowSync $ do
   let op    = Internal.leadingClause ql.qlCypher
       attrs = opAttrsExplicit op
   histogramRecord (biDurationHist inst)    ql.qlClientTime                 attrs
@@ -247,13 +280,15 @@ instQueryLogger inst ql meta = do
   histogramRecord (biRowsHist inst)        (fromIntegral ql.qlRowCount)    attrs
 
   when (biEmitCallbackSpans inst) $ do
-    ctx <- Ctx.getContext
-    let spanArgs = querySpanArgs op ql.qlCypher (paramKeys ql.qlParameters) (nonEmptyText meta.db)
+    ctx   <- Ctx.getContext
+    endTs <- getTimestamp
+    let startTs  = backdateTimestamp endTs ql.qlClientTime
+        spanArgs = querySpanArgs op ql.qlCypher (paramKeys ql.qlParameters) (nonEmptyText meta.db)
+                     (Just startTs)
                      (attr "db.neo4j.rows" (fromIntegral ql.qlRowCount :: Int64))
-    bracket
-      (createSpanWithoutCallStack (biTracer inst) ctx op spanArgs)
-      (`endSpan` Nothing)
-      (\_ -> pure ())
+    mask_ $ do
+      sp <- createSpanWithoutCallStack (biTracer inst) ctx op spanArgs
+      endSpan sp (Just endTs)
 
 
 -- | Callback for t'Database.Bolty.Config'\'s @queryErrorLogger@.
@@ -261,14 +296,16 @@ instQueryLogger inst ql meta = do
 -- Records the duration histogram (so error and success latency remain
 -- comparable per @db.operation@), increments @db.client.operation.errors@
 -- labelled by @db.error.type@ (via 'OpenTelemetry.Instrumentation.Bolty.Internal.classifyErrorType'), and when
--- 'bioEmitCallbackSpans' is 'True' emits an error @Client@-kind span carrying
--- the redacted statement, fingerprint, optional sorted parameter keys (never
--- values), and @db.error.type@.
+-- 'bioEmitCallbackSpans' is 'True' emits an error @Client@-kind span backdated
+-- by @qelClientTime@ carrying the redacted statement, fingerprint, optional
+-- sorted parameter keys (never values), and @db.error.type@.
 --
 -- Captures regular queries, @bolty-streamly@ streaming failures, and
 -- @BEGIN@\/@COMMIT@\/@ROLLBACK@ control failures emitted by @bolty@.
+-- Synchronous exceptions from the OTel provider are swallowed; asynchronous
+-- exceptions still propagate.
 instErrorLogger :: BoltyInstrumentation -> Bolty.QueryErrorLog -> IO ()
-instErrorLogger inst qel = do
+instErrorLogger inst qel = swallowSync $ do
   let op        = Internal.leadingClause qel.qelCypher
       errorType = Internal.classifyErrorType qel.qelError
       attrs     = opErrorAttrs op errorType
@@ -276,13 +313,15 @@ instErrorLogger inst qel = do
   counterAdd      (biErrorsCounter inst) 1 attrs
 
   when (biEmitCallbackSpans inst) $ do
-    ctx <- Ctx.getContext
-    let spanArgs = querySpanArgs op qel.qelCypher (paramKeys qel.qelParameters) Nothing
+    ctx   <- Ctx.getContext
+    endTs <- getTimestamp
+    let startTs  = backdateTimestamp endTs qel.qelClientTime
+        spanArgs = querySpanArgs op qel.qelCypher (paramKeys qel.qelParameters) Nothing
+                     (Just startTs)
                      (attr "db.error.type" errorType)
-    bracket
-      (createSpanWithoutCallStack (biTracer inst) ctx op spanArgs)
-      (`endSpan` Nothing)
-      (\sp -> setStatus sp (Error errorType))
+    mask_ $ do
+      sp <- createSpanWithoutCallStack (biTracer inst) ctx op spanArgs
+      setStatus sp (Error errorType) `finally` endSpan sp (Just endTs)
 
 
 -- | Callback for t'Database.Bolty.PoolConfig'\'s @poolEventLogger@.
@@ -294,9 +333,10 @@ instErrorLogger inst qel = do
 --
 -- The exception carried by v'Database.Bolty.PoolConnectFailed' is deliberately not
 -- exported as an attribute to avoid leaking connection strings or host-local
--- details and to keep metric cardinality fixed.
+-- details and to keep metric cardinality fixed. Synchronous exceptions from
+-- the OTel provider are swallowed; asynchronous exceptions still propagate.
 instPoolEventLogger :: BoltyInstrumentation -> Bolty.PoolEvent -> IO ()
-instPoolEventLogger inst ev =
+instPoolEventLogger inst ev = swallowSync $
   counterAdd (biConnEventsCounter inst) 1 $ case ev of
     Bolty.PoolConnectFailed _  -> poolEventConnectFailedAttrs
     Bolty.PoolValidationFailed -> poolEventValidationFailedAttrs
@@ -304,29 +344,39 @@ instPoolEventLogger inst ev =
     Bolty.PoolRetriesExhausted -> poolEventRetriesExhaustedAttrs
 
 
--- | Bracket a monadic action with a @Client@-kind span whose duration matches
--- the wall-clock execution time of the query.
+-- | Bracket a monadic action with an active @Client@-kind query span attached
+-- to "OpenTelemetry.Context.ThreadLocal" for the duration of the action.
 --
--- Polymorphic in @(MonadIO m, MonadMask m)@, so it composes directly over
--- plain 'IO', @bolty@\'s t'Database.Bolty.BoltM' (@Eff \'[Bolty, IOE]@), any
--- @effectful@ stack carrying @IOE@, @Database.Bolty.Mtl.BoltMtl@, @ExceptT@,
--- @MaybeT@, and @bolty-streamly@\'s bracketed streams. Uses
--- 'Control.Monad.Catch.generalBracket' so both runtime exceptions and monadic aborts (such as
--- @ExceptT@\'s @throwError@ or @effectful@\'s @Error.throwError@) cleanly
--- detach the thread-local context and end the span without leaking.
---
--- Construct t'BoltyInstrumentation' with
+-- Note that 'instQueryLogger' and 'instErrorLogger' already backdate callback
+-- spans using bolty's measured round-trip duration (preserving @db.neo4j.rows@,
+-- @db.neo4j.param_keys@, @db.namespace@, and @BEGIN@\/@COMMIT@\/@ROLLBACK@
+-- spans without requiring @IOE@ in pure @Bolty :> es@ stacks). Reach for
+-- 'withQuerySpan' specifically when you need the query span to act as the
+-- live ambient parent span while downstream code executes (for example inside
+-- a @bolty-streamly@ bracketed stream callback so row-processing spans nest
+-- under the query span). Pair with
 --
 -- > defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
 --
--- via 'newBoltyInstrumentationWith' so each query emits one real-timing span
--- instead of both a bracketed span and a post-hoc callback span.
+-- via 'newBoltyInstrumentationWith' when bracketing every query to avoid
+-- emitting two spans per query.
 --
--- The span is nested under the ambient "OpenTelemetry.Context.ThreadLocal"
--- context and attached as the active span for the duration of the action. On
--- exception, @db.error.type@ is recorded and span status is set to
--- @Error errType@ using 'OpenTelemetry.Instrumentation.Bolty.Internal.classifyErrorType' (never
--- @displayException@) before the exception propagates.
+-- Polymorphic in @(MonadIO m, MonadMask m)@, composing directly over plain
+-- 'IO', t'Database.Bolty.BoltM' (@Eff \'[Bolty, IOE]@), any @effectful@ stack
+-- carrying @IOE@, @Database.Bolty.Mtl.BoltMtl@, @ExceptT@, and @MaybeT@. Uses
+-- 'Control.Monad.Catch.generalBracket' so monadic aborts (such as @ExceptT@\'s
+-- @throwError@) cleanly detach context and end the span without leaking.
+-- (Note that @effectful@\'s @Effectful.Error.Static.throwError@ raises an
+-- internal exception rather than triggering 'ExitCaseAbort'; configure a
+-- 'TracerProvider' t'OpenTelemetry.Trace.Core.ExceptionHandler' if you want specific exceptions
+-- ignored or recorded without 'Error' status.)
+--
+-- On exception, 'resolveException' on the configured 'Tracer' is consulted:
+-- 'IgnoredException' leaves the span untouched, 'RecordedException' adds
+-- @db.error.type@ without setting 'Error' status, and 'ErrorException'
+-- (default) adds @db.error.type@ and sets span status to @Error errType@ via
+-- 'OpenTelemetry.Instrumentation.Bolty.Internal.classifyErrorType' (never
+-- @displayException@).
 withQuerySpan
   :: (MonadIO m, MonadMask m)
   => BoltyInstrumentation
@@ -337,7 +387,7 @@ withQuerySpan
   -> m a
 withQuerySpan inst cypher action = do
   let op       = Internal.leadingClause cypher
-      spanArgs = querySpanArgs op cypher Nothing Nothing mempty
+      spanArgs = querySpanArgs op cypher Nothing Nothing Nothing mempty
   fst <$> MC.generalBracket
     (liftIO $ do
       ctx   <- Ctx.getContext
@@ -348,10 +398,16 @@ withQuerySpan inst cypher action = do
     (\(sp, token) exitCase -> liftIO $ do
       let recordErr :: IO ()
           recordErr = case exitCase of
-            ExitCaseException exc -> do
-              let errType = Internal.classifyErrorType exc
-              OTel.addAttribute sp ("db.error.type" :: Text) errType
-              setStatus sp (Error errType)
+            ExitCaseException exc ->
+              case resolveException (biTracer inst) exc of
+                ExceptionResponse IgnoredException _ -> pure ()
+                ExceptionResponse RecordedException _ -> do
+                  let errType = Internal.classifyErrorType exc
+                  OTel.addAttribute sp ("db.error.type" :: Text) errType
+                ExceptionResponse ErrorException _ -> do
+                  let errType = Internal.classifyErrorType exc
+                  OTel.addAttribute sp ("db.error.type" :: Text) errType
+                  setStatus sp (Error errType)
             ExitCaseSuccess _ -> pure ()
             ExitCaseAbort     -> pure ()
       recordErr `finally` (Ctx.detachContext token `finally` endSpan sp Nothing))
@@ -361,69 +417,194 @@ withQuerySpan inst cypher action = do
 -- | Wire the three pool observable instruments (@db.client.connection.count@
 -- with @state=\"used\"@, @db.client.connection.acquisitions@, and
 -- @db.client.connection.wait_time@, all tagged with @db.system=\"neo4j\"@) to
--- a live t'Database.Bolty.BoltPool'.
+-- a single live t'Database.Bolty.BoltPool'.
 --
--- Returns a composite t'ObservableCallbackHandle' whose
+-- Returns an idempotent composite t'ObservableCallbackHandle' whose
 -- 'unregisterObservableCallback' removes all three callbacks (for example when
--- tearing down a pool). Call once per @(instrumentation, pool)@ pair.
+-- tearing down a pool).
+--
+-- If your application registers more than one pool against the same
+-- t'BoltyInstrumentation', use 'registerPoolMetricsNamed' with distinct pool
+-- names so asynchronous observations do not collide on identical attribute
+-- sets.
 registerPoolMetrics
   :: BoltyInstrumentation
   -> Bolty.BoltPool
   -> IO ObservableCallbackHandle
-registerPoolMetrics inst pool = registerCounterSource inst (Bolty.poolCounters pool)
+registerPoolMetrics inst pool = registerCounterSource inst Nothing (Bolty.poolCounters pool)
+
+
+-- | Like 'registerPoolMetrics', but tags all three pool instruments with
+-- @pool.name=\<name\>@ (when non-empty) so multiple pools can safely share a
+-- single t'BoltyInstrumentation' without colliding in the OTel Metrics SDK.
+registerPoolMetricsNamed
+  :: BoltyInstrumentation
+  -> Text
+  -- ^ Stable low-cardinality pool name (e.g. @\"primary\"@, @\"analytics\"@)
+  -> Bolty.BoltPool
+  -> IO ObservableCallbackHandle
+registerPoolMetricsNamed inst poolName pool =
+  registerCounterSource inst (nonEmptyText poolName) (Bolty.poolCounters pool)
 
 
 -- | Like 'registerPoolMetrics', but samples aggregated cluster counters from
 -- a t'Database.Bolty.RoutingPool' via 'Database.Bolty.routingPoolCounters'.
+--
+-- Cumulative counters (@db.client.connection.acquisitions@ and
+-- @db.client.connection.wait_time@) are wrapped in a monotonic accumulator so
+-- cluster node eviction or pool teardown before unregistration never causes an
+-- OTel @ObservableCounter@ decrease or spurious Prometheus counter-reset spike.
+--
+-- When registering multiple routing pools on one t'BoltyInstrumentation', use
+-- 'registerRoutingPoolMetricsNamed'.
 registerRoutingPoolMetrics
   :: BoltyInstrumentation
   -> Bolty.RoutingPool
   -> IO ObservableCallbackHandle
-registerRoutingPoolMetrics inst rp = registerCounterSource inst (Bolty.routingPoolCounters rp)
+registerRoutingPoolMetrics inst rp =
+  registerCounterSource inst Nothing (Bolty.routingPoolCounters rp)
+
+
+-- | Like 'registerRoutingPoolMetrics', but tags all three pool instruments
+-- with @pool.name=\<name\>@ (when non-empty) so multiple routing pools can
+-- share one t'BoltyInstrumentation' without attribute collisions.
+registerRoutingPoolMetricsNamed
+  :: BoltyInstrumentation
+  -> Text
+  -- ^ Stable low-cardinality pool name (e.g. @\"cluster-main\"@)
+  -> Bolty.RoutingPool
+  -> IO ObservableCallbackHandle
+registerRoutingPoolMetricsNamed inst poolName rp =
+  registerCounterSource inst (nonEmptyText poolName) (Bolty.routingPoolCounters rp)
+
+
+-- | Monotonic tracker protecting cumulative OTel t'ObservableCounter's from
+-- ever decreasing (e.g. when a t'Database.Bolty.RoutingPool' evicts a server
+-- pool or is destroyed prior to callback unregistration).
+type MonotonicState :: Type
+data MonotonicState = MonotonicState !Int64 !Int64
+
+
+newMonotonicRef :: IO (IORef (Maybe MonotonicState))
+newMonotonicRef = newIORef Nothing
+
+
+stepMonotonic :: IORef (Maybe MonotonicState) -> Int64 -> IO Int64
+stepMonotonic ref rawVal =
+  let cur = max 0 rawVal
+  in atomicModifyIORef' ref $ \case
+       Nothing ->
+         (Just (MonotonicState cur cur), cur)
+       Just (MonotonicState prevRaw prevCum) ->
+         let delta  = if cur >= prevRaw then cur - prevRaw else 0
+             newCum = if prevCum > maxBound - delta then maxBound else prevCum + delta
+         in (Just (MonotonicState cur newCum), newCum)
 
 
 registerCounterSource
   :: BoltyInstrumentation
+  -> Maybe Text
   -> IO Bolty.PoolCounters
   -> IO ObservableCallbackHandle
-registerCounterSource inst readCounters = mask_ $ do
+registerCounterSource inst mPoolName readCounters = mask_ $ do
+  let countAttrs  = mkPoolConnCountAttrs mPoolName
+      systemAttrs = mkPoolSystemAttrs mPoolName
+  acqsRef <- newMonotonicRef
+  waitRef <- newMonotonicRef
+  doneRef <- newIORef False
+
   hCount <- observableGaugeRegisterCallback (biConnCountGauge inst) $ \result -> do
     counters <- readCounters
-    observe result (fromIntegral counters.pcActive) poolConnCountAttrs
+    observe result (fromIntegral counters.pcActive) countAttrs
   hAcqs <- (observableCounterRegisterCallback (biAcquisitionsCtr inst) $ \result -> do
     counters <- readCounters
-    observe result (fromIntegral counters.pcTotalAcqs) poolSystemAttrs)
+    val <- stepMonotonic acqsRef (fromIntegral counters.pcTotalAcqs)
+    observe result val systemAttrs)
       `onException` unregisterObservableCallback hCount
   hWait <- (observableCounterRegisterCallback (biWaitTimeCtr inst) $ \result -> do
     counters <- readCounters
-    observe result (word64ToInt64 counters.pcTotalWaitNs) poolSystemAttrs)
+    val <- stepMonotonic waitRef (word64ToInt64 counters.pcTotalWaitNs)
+    observe result val systemAttrs)
       `onException` (unregisterObservableCallback hAcqs `finally` unregisterObservableCallback hCount)
-  pure $ ObservableCallbackHandle $
-    unregisterObservableCallback hWait
-      `finally` (unregisterObservableCallback hAcqs `finally` unregisterObservableCallback hCount)
+  pure $ ObservableCallbackHandle $ mask_ $ do
+    already <- atomicModifyIORef' doneRef (\d -> (True, d))
+    unless already $
+      unregisterObservableCallback hWait
+        `finally` (unregisterObservableCallback hAcqs `finally` unregisterObservableCallback hCount)
 
 
 -- | Build initial t'SpanArguments' for a @Client@ query span so samplers and
 -- @SpanProcessor.onStart@ see the canonical @db.*@ attributes immediately.
-querySpanArgs :: Text -> Text -> Maybe [Text] -> Maybe Text -> AttrsBuilder -> SpanArguments
-querySpanArgs op cypher mParamKeys mDb extra = defaultSpanArguments
-  { kind       = Client
-  , attributes = buildAttrs $
-         attr "db.system" ("neo4j" :: Text)
-      <> attr "db.operation" op
-      <> attr "db.statement" (Internal.normalize cypher)
-      <> attr "db.query.fingerprint" (Internal.fingerprint cypher)
-      <> optAttr "db.neo4j.param_keys" mParamKeys
-      <> optAttr "db.namespace" mDb
-      <> extra
-  }
+-- Normalizes the Cypher text once and reuses it for both @db.statement@
+-- (capped at 4096 characters) and @db.query.fingerprint@ (computed over the
+-- full normalized query).
+querySpanArgs
+  :: Text
+  -> Text
+  -> Maybe [Text]
+  -> Maybe Text
+  -> Maybe Timestamp
+  -> AttrsBuilder
+  -> SpanArguments
+querySpanArgs op cypher mParamKeys mDb mStart extra =
+  let norm = Internal.normalize cypher
+      stmt = T.take maxStatementLength norm
+      fp   = Internal.fingerprintNormalized norm
+  in defaultSpanArguments
+       { kind       = Client
+       , startTime  = mStart
+       , attributes = buildAttrs $
+              attr "db.system" ("neo4j" :: Text)
+           <> attr "db.operation" op
+           <> attr "db.statement" stmt
+           <> attr "db.query.fingerprint" fp
+           <> optAttr "db.neo4j.param_keys" mParamKeys
+           <> optAttr "db.namespace" mDb
+           <> extra
+       }
 
 
--- | Extract sorted parameter key names (never values), or 'Nothing' when empty.
+-- | Compute a backdated start t'Timestamp' from an end timestamp and a duration
+-- in milliseconds. Safely clamps @NaN@, negative, infinite, or out-of-range
+-- durations so unsigned underflow\/overflow cannot occur.
+backdateTimestamp :: Timestamp -> Double -> Timestamp
+backdateTimestamp endTs clientMs =
+  let endNs = timestampToNanoseconds endTs
+      durNs = msToNsClamped clientMs
+  in Timestamp (if durNs >= endNs then 0 else endNs - durNs)
+
+
+msToNsClamped :: Double -> Word64
+msToNsClamped ms
+  | isNaN ms || isInfinite ms || ms <= 0 = 0
+  | otherwise =
+      let nsDouble = ms * 1_000_000
+      in if isNaN nsDouble || isInfinite nsDouble
+           then maxBound
+           else
+             let nsInt :: Integer
+                 nsInt = round nsDouble
+             in if nsInt >= toInteger (maxBound :: Word64)
+                  then maxBound
+                  else fromInteger nsInt
+
+
+-- | Swallow synchronous exceptions while letting asynchronous exceptions
+-- propagate so observability issues can never disrupt database operations.
+swallowSync :: IO () -> IO ()
+swallowSync action =
+  action `catch` \(e :: SomeException) ->
+    case fromException @SomeAsyncException e of
+      Just _  -> throwIO e
+      Nothing -> pure ()
+
+
+-- | Extract bounded, sorted parameter key names (never values), or 'Nothing'
+-- when empty.
 paramKeys :: H.HashMap Text a -> Maybe [Text]
 paramKeys m
   | H.null m  = Nothing
-  | otherwise = Just (L.sort (H.keys m))
+  | otherwise = Just (take maxParamKeys (map (T.take maxParamKeyLength) (L.sort (H.keys m))))
 
 
 nonEmptyText :: Text -> Maybe Text
@@ -438,10 +619,26 @@ mkAttrs :: AttrsBuilder -> Attributes
 mkAttrs = addAttributesFromBuilder defaultAttributeLimits emptyAttributes
 
 
+-- | Pre-allocated attribute sets for all known leading Cypher clauses plus
+-- @\"unknown\"@, avoiding per-query allocation on the success hot path.
+opAttrsTable :: H.HashMap Text Attributes
+opAttrsTable = H.fromList
+  [ (op, buildOpAttrs op)
+  | op <- "unknown" : HS.toList Internal.knownLeadingClauses
+  ]
+  where
+    buildOpAttrs :: Text -> Attributes
+    buildOpAttrs op = mkAttrs $
+         attr "db.system" ("neo4j" :: Text)
+      <> attr "db.operation" op
+
+
 opAttrsExplicit :: Text -> Attributes
-opAttrsExplicit op = mkAttrs $
-     attr "db.system" ("neo4j" :: Text)
-  <> attr "db.operation" op
+opAttrsExplicit op = H.lookupDefault fallback op opAttrsTable
+  where
+    fallback = mkAttrs $
+         attr "db.system" ("neo4j" :: Text)
+      <> attr "db.operation" op
 
 
 opErrorAttrs :: Text -> Text -> Attributes
@@ -459,6 +656,21 @@ poolConnCountAttrs :: Attributes
 poolConnCountAttrs = mkAttrs $
      attr "db.system" ("neo4j" :: Text)
   <> attr "state" ("used" :: Text)
+
+
+mkPoolSystemAttrs :: Maybe Text -> Attributes
+mkPoolSystemAttrs Nothing = poolSystemAttrs
+mkPoolSystemAttrs (Just poolName) = mkAttrs $
+     attr "db.system" ("neo4j" :: Text)
+  <> attr "pool.name" poolName
+
+
+mkPoolConnCountAttrs :: Maybe Text -> Attributes
+mkPoolConnCountAttrs Nothing = poolConnCountAttrs
+mkPoolConnCountAttrs (Just poolName) = mkAttrs $
+     attr "db.system" ("neo4j" :: Text)
+  <> attr "state" ("used" :: Text)
+  <> attr "pool.name" poolName
 
 
 poolEventAttrs :: Text -> Attributes

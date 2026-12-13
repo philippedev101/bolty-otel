@@ -5,8 +5,10 @@
 module OpenTelemetry.Instrumentation.Bolty.Internal
   ( -- * Cypher fingerprinting / classification
     leadingClause
+  , knownLeadingClauses
   , normalize
   , fingerprint
+  , fingerprintNormalized
     -- * Exception classification
   , classifyErrorType
     -- * Histogram bucket layouts
@@ -17,7 +19,8 @@ module OpenTelemetry.Instrumentation.Bolty.Internal
   , instrumentationLibraryVersion
   ) where
 
-import           Control.Exception        (IOException, SomeException(..), fromException)
+import           Control.Exception        (AsyncException(..), IOException, SomeAsyncException(..),
+                                           SomeException(..), fromException)
 import qualified Crypto.Hash.SHA256       as SHA256
 import qualified Data.ByteString.Base16   as B16
 import           Data.Char                (isAlpha, isAlphaNum, isDigit, isHexDigit, isOctDigit,
@@ -27,7 +30,9 @@ import           Data.Kind                (Type)
 import           Data.Text                (Text)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as TE
-import           Data.Typeable            (typeOf)
+import qualified Data.Text.Lazy           as TL
+import qualified Data.Text.Lazy.Builder   as TLB
+import           Data.Typeable            (Typeable, cast, typeOf)
 import           Data.Version             (showVersion)
 import           System.IO.Error          (ioeGetErrorType)
 
@@ -41,12 +46,13 @@ import qualified Paths_bolty_otel
 -- cardinality stays strictly bounded.
 --
 -- Strategy: skip leading whitespace and Cypher comments (@\/\/ ...@ and
--- @\/* ... *\/@), extract the first identifier token, uppercase it, and match
--- it against the finite set of Cypher clauses and Bolt transaction commands
--- (@BEGIN@, @COMMIT@, @ROLLBACK@). Two-word clauses (@DETACH DELETE@,
--- @OPTIONAL MATCH@, @LOAD CSV@) fold to their first keyword. Unrecognized
--- leading tokens, typos, empty inputs, and non-keywords return @\"unknown\"@
--- so malformed queries can never inflate metric cardinality.
+-- @\/* ... *\/@), inspect the first identifier token (bounded at 16 characters
+-- so malformed multi-megabyte inputs return @\"unknown\"@ in O(1)), uppercase
+-- it, and match it against 'knownLeadingClauses' (Cypher clauses plus Bolt
+-- transaction commands @BEGIN@, @COMMIT@, @ROLLBACK@). Two-word clauses
+-- (@DETACH DELETE@, @OPTIONAL MATCH@, @LOAD CSV@) fold to their first keyword.
+-- Unrecognized leading tokens, typos, empty inputs, and non-keywords return
+-- @\"unknown\"@ so malformed queries can never inflate metric cardinality.
 --
 -- >>> leadingClause "MATCH (n:User) RETURN n"
 -- "MATCH"
@@ -59,12 +65,14 @@ import qualified Paths_bolty_otel
 leadingClause :: Text -> Text
 leadingClause t =
   let stripped = stripLeadingTrivia t
-      kw       = T.takeWhile isIdentRest stripped
-  in case T.uncons kw of
-       Just (c, _) | isAlpha c ->
-         let upper = T.map toUpper kw
-         in if HS.member upper knownLeadingClauses then upper else "unknown"
-       _ -> "unknown"
+      kw       = T.takeWhile isIdentRest (T.take 17 stripped)
+  in if T.length kw > 16
+       then "unknown"
+       else case T.uncons kw of
+              Just (c, _) | isAlpha c ->
+                let upper = T.map toUpper kw
+                in if HS.member upper knownLeadingClauses then upper else "unknown"
+              _ -> "unknown"
 
 
 -- | Skip leading whitespace and Cypher single-line (@\/\/@) or block
@@ -162,12 +170,14 @@ instrumentationLibraryVersion :: Text
 instrumentationLibraryVersion = T.pack (showVersion Paths_bolty_otel.version)
 
 
--- | Lexical context of the previous emitted character in 'normalize'.
+-- | Lexical context of the previous emitted token in 'normalize'.
 type PrevTok :: Type
 data PrevTok
-  = PrevOther
+  = PrevOp
   | PrevIdent
   | PrevDot
+  | PrevVal
+  | PrevSpace
   deriving stock (Eq)
 
 
@@ -177,14 +187,15 @@ data PrevTok
 --   comment text cannot leak user data or disturb quoting.
 -- * Single-quoted and double-quoted string literals (escape-aware) and numeric
 --   literals (decimal, float, scientific notation, hex @0x...@, octal @0o...@,
---   underscore-grouped) become @?@.
+--   underscore-grouped, and unary-signed literals after operators\/delimiters
+--   such as @{lat: -37.8}@ or @WHERE x = -5@) become @?@.
 -- * @$paramName@ parameter slots, backtick-quoted identifiers (including
---   doubled-backtick escapes), and digits embedded in identifiers (@n1@, @x42@)
---   are preserved verbatim.
--- * Binary operators (@1+x@, @10-5@) and path range operators (@*1..5@, @*..5@)
---   remain structurally intact.
--- * Whitespace runs are collapsed to single spaces and leading\/trailing
---   whitespace is trimmed.
+--   doubled-backtick escapes and internal spaces), and digits embedded in
+--   identifiers (@n1@, @x42@) are preserved verbatim.
+-- * Binary operators (@1+x@, @10-5@, @(x)-1@) and path range operators
+--   (@*1..5@, @*..5@) remain structurally intact.
+-- * Runs of whitespace outside backtick identifiers are collapsed to single
+--   spaces and leading\/trailing whitespace is trimmed.
 --
 -- Two semantically equivalent queries (modulo whitespace, comments, and literal
 -- values) produce identical 'normalize' output, making it the canonical input
@@ -198,85 +209,157 @@ data PrevTok
 -- >>> normalize "MATCH   (n)\n  RETURN\tn"
 -- "MATCH (n) RETURN n"
 normalize :: Text -> Text
-normalize = collapseWhitespace . T.pack . scan PrevOther . T.unpack
+normalize = go PrevOp False False mempty
   where
-    scan :: PrevTok -> String -> String
-    scan _ [] = []
-    scan _ ('/' : '/' : rest) = ' ' : scan PrevOther (dropLineComment rest)
-    scan _ ('/' : '*' : rest) = ' ' : scan PrevOther (dropBlockComment rest)
-    scan _ ('\'' : rest) = '?' : scan PrevOther (skipQuoted '\'' rest)
-    scan _ ('"'  : rest) = '?' : scan PrevOther (skipQuoted '"'  rest)
-    scan _ ('`'  : rest) = '`' : copyBacktick rest
-    scan _ ('$'  : rest) =
-      let (ident, rest') = span isIdentRest rest
-      in '$' : ident ++ scan PrevIdent rest'
-    scan prev ('0' : x : d : rest)
-      | prev /= PrevIdent && (x == 'x' || x == 'X') && isHexDigit d =
-          '?' : scan PrevOther (skipDigitsWithSep isHexDigit rest)
-    scan prev ('0' : o : d : rest)
-      | prev /= PrevIdent && (o == 'o' || o == 'O') && isOctDigit d =
-          '?' : scan PrevOther (skipDigitsWithSep isOctDigit rest)
-    scan PrevOther ('.' : d : rest)
-      | isDigit d =
-          '?' : scan PrevOther (skipExponent (skipDigitsWithSep isDigit rest))
-    scan prev (c : rest)
-      | isDigit c && prev /= PrevIdent =
-          '?' : scan PrevOther (skipDecimalRest rest)
-      | c == '.' = '.' : scan PrevDot rest
-      | isAlpha c || c == '_' = c : scan PrevIdent rest
-      | isDigit c = c : scan PrevIdent rest
-      | otherwise = c : scan PrevOther rest
+    emit :: Bool -> Bool -> TLB.Builder -> TLB.Builder -> TLB.Builder
+    emit needSp hadOut acc b =
+      acc <> (if needSp && hadOut then TLB.singleton ' ' else mempty) <> b
 
-    dropLineComment :: String -> String
-    dropLineComment []             = []
-    dropLineComment ('\n' : rest)  = rest
-    dropLineComment ('\r' : rest)  = rest
-    dropLineComment (_ : rest)     = dropLineComment rest
+    afterSpace :: PrevTok -> PrevTok
+    afterSpace PrevOp = PrevOp
+    afterSpace _      = PrevSpace
 
-    dropBlockComment :: String -> String
-    dropBlockComment []                  = []
-    dropBlockComment ('*' : '/' : rest)  = rest
-    dropBlockComment (_ : rest)          = dropBlockComment rest
+    go :: PrevTok -> Bool -> Bool -> TLB.Builder -> Text -> Text
+    go prev needSp hadOut acc s = case T.uncons s of
+      Nothing -> TL.toStrict (TLB.toLazyText acc)
+      Just (c, rest)
+        | isSpace c ->
+            go (afterSpace prev) True hadOut acc (T.dropWhile isSpace rest)
+        | c == '/' && "/" `T.isPrefixOf` rest ->
+            let rest' = T.dropWhile (\ch -> ch /= '\n' && ch /= '\r') (T.drop 1 rest)
+            in go (afterSpace prev) True hadOut acc rest'
+        | c == '/' && "*" `T.isPrefixOf` rest ->
+            case T.breakOn "*/" (T.drop 1 rest) of
+              (_, afterComment)
+                | T.null afterComment -> TL.toStrict (TLB.toLazyText acc)
+                | otherwise -> go (afterSpace prev) True hadOut acc (T.drop 2 afterComment)
+        | c == '\'' || c == '"' ->
+            go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) (skipQuoted c rest)
+        | c == '`' ->
+            let (chunk, rest') = takeBacktick s
+            in go PrevIdent False True (emit needSp hadOut acc (TLB.fromText chunk)) rest'
+        | c == '$' ->
+            let (ident, rest') = T.span isIdentRest rest
+            in go PrevIdent False True (emit needSp hadOut acc (TLB.singleton '$' <> TLB.fromText ident)) rest'
+        | (c == '-' || c == '+') && prev == PrevOp
+        , Just rest' <- consumeNumber rest ->
+            go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
+        | c == '.' && (prev == PrevOp || prev == PrevSpace)
+        , Just rest' <- consumeLeadingDotFloat s ->
+            go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
+        | isDigit c && prev /= PrevIdent
+        , Just rest' <- consumeUnsignedNumber s ->
+            go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
+        | isAlpha c || c == '_' ->
+            let (ident, rest') = T.span isIdentRest s
+            in go PrevIdent False True (emit needSp hadOut acc (TLB.fromText ident)) rest'
+        | isDigit c ->
+            go PrevIdent False True (emit needSp hadOut acc (TLB.singleton c)) rest
+        | c == '.' ->
+            go PrevDot False True (emit needSp hadOut acc (TLB.singleton '.')) rest
+        | c == ')' || c == ']' || c == '}' || c == '?' ->
+            go PrevVal False True (emit needSp hadOut acc (TLB.singleton c)) rest
+        | isOperatorOrOpenDelim c ->
+            go PrevOp False True (emit needSp hadOut acc (TLB.singleton c)) rest
+        | otherwise ->
+            go PrevVal False True (emit needSp hadOut acc (TLB.singleton c)) rest
 
-    skipQuoted :: Char -> String -> String
-    skipQuoted _   []                = []
-    skipQuoted end ('\\' : _ : rest) = skipQuoted end rest
-    skipQuoted end (c : rest)
-      | c == end  = rest
-      | otherwise = skipQuoted end rest
 
-    copyBacktick :: String -> String
-    copyBacktick []                = []
-    copyBacktick ('`' : '`' : rs)  = '`' : '`' : copyBacktick rs
-    copyBacktick ('`' : rs)        = '`' : scan PrevIdent rs
-    copyBacktick (c : rs)          = c : copyBacktick rs
+isOperatorOrOpenDelim :: Char -> Bool
+isOperatorOrOpenDelim c =
+  c == ':' || c == ',' || c == '(' || c == '[' || c == '{'
+    || c == '=' || c == '<' || c == '>' || c == '+' || c == '-'
+    || c == '*' || c == '/' || c == '%' || c == '^' || c == ';'
+    || c == '!' || c == '~' || c == '|' || c == '&'
 
-    skipDigitsWithSep :: (Char -> Bool) -> String -> String
-    skipDigitsWithSep p (c : rest)
-      | p c = skipDigitsWithSep p rest
-    skipDigitsWithSep p ('_' : c : rest)
-      | p c = skipDigitsWithSep p rest
-    skipDigitsWithSep _ rest = rest
 
-    skipDecimalRest :: String -> String
-    skipDecimalRest rest =
-      let afterInt  = skipDigitsWithSep isDigit rest
-          afterFrac = case afterInt of
-            ('.' : d : rs) | isDigit d -> skipDigitsWithSep isDigit rs
-            rs                         -> rs
-      in skipExponent afterFrac
+skipQuoted :: Char -> Text -> Text
+skipQuoted end = go
+  where
+    go s =
+      let (_, rest) = T.break (\c -> c == end || c == '\\') s
+      in case T.uncons rest of
+           Nothing -> T.empty
+           Just (c, after)
+             | c == '\\' -> go (T.drop 1 after)
+             | otherwise -> after
 
-    skipExponent :: String -> String
-    skipExponent (e : s : d : rs)
-      | (e == 'e' || e == 'E') && (s == '+' || s == '-') && isDigit d =
-          skipDigitsWithSep isDigit rs
-    skipExponent (e : d : rs)
-      | (e == 'e' || e == 'E') && isDigit d =
-          skipDigitsWithSep isDigit rs
-    skipExponent rs = rs
 
-    collapseWhitespace :: Text -> Text
-    collapseWhitespace = T.unwords . T.words
+takeBacktick :: Text -> (Text, Text)
+takeBacktick s = case T.uncons s of
+  Just ('`', rest) ->
+    let (b, remaining) = go (TLB.singleton '`') rest
+    in (TL.toStrict (TLB.toLazyText b), remaining)
+  _ -> (T.empty, s)
+  where
+    go acc cur = case T.breakOn "`" cur of
+      (chunk, rest) -> case T.uncons rest of
+        Nothing -> (acc <> TLB.fromText chunk, T.empty)
+        Just (_, afterOne) -> case T.uncons afterOne of
+          Just ('`', afterTwo) -> go (acc <> TLB.fromText chunk <> TLB.fromText "``") afterTwo
+          _                    -> (acc <> TLB.fromText chunk <> TLB.singleton '`', afterOne)
+
+
+skipDigitsWithSep :: (Char -> Bool) -> Text -> Text
+skipDigitsWithSep p = go
+  where
+    go s =
+      let after = T.dropWhile p s
+      in case T.uncons after of
+           Just ('_', rest) -> case T.uncons rest of
+             Just (d, rest') | p d -> go rest'
+             _                     -> after
+           _ -> after
+
+
+skipDecimalRest :: Text -> Text
+skipDecimalRest rest =
+  let afterInt  = skipDigitsWithSep isDigit rest
+      afterFrac = case T.uncons afterInt of
+        Just ('.', r1) -> case T.uncons r1 of
+          Just (d, r2) | isDigit d -> skipDigitsWithSep isDigit r2
+          _                        -> afterInt
+        _ -> afterInt
+  in skipExponent afterFrac
+
+
+skipExponent :: Text -> Text
+skipExponent s = case T.uncons s of
+  Just (e, r1) | e == 'e' || e == 'E' -> case T.uncons r1 of
+    Just (sgn, r2) | sgn == '+' || sgn == '-' -> case T.uncons r2 of
+      Just (d, r3) | isDigit d -> skipDigitsWithSep isDigit r3
+      _                        -> s
+    Just (d, r2) | isDigit d -> skipDigitsWithSep isDigit r2
+    _                        -> s
+  _ -> s
+
+
+consumeLeadingDotFloat :: Text -> Maybe Text
+consumeLeadingDotFloat s = case T.uncons s of
+  Just ('.', r1) -> case T.uncons r1 of
+    Just (d, r2) | isDigit d -> Just (skipExponent (skipDigitsWithSep isDigit r2))
+    _                        -> Nothing
+  _ -> Nothing
+
+
+consumeUnsignedNumber :: Text -> Maybe Text
+consumeUnsignedNumber s = case T.uncons s of
+  Just ('0', r1) -> case T.uncons r1 of
+    Just (x, r2) | x == 'x' || x == 'X' -> case T.uncons r2 of
+      Just (d, r3) | isHexDigit d -> Just (skipDigitsWithSep isHexDigit r3)
+      _                           -> Just (skipDecimalRest r1)
+    Just (o, r2) | o == 'o' || o == 'O' -> case T.uncons r2 of
+      Just (d, r3) | isOctDigit d -> Just (skipDigitsWithSep isOctDigit r3)
+      _                           -> Just (skipDecimalRest r1)
+    _ -> Just (skipDecimalRest r1)
+  Just (c, r1) | isDigit c -> Just (skipDecimalRest r1)
+  _ -> Nothing
+
+
+consumeNumber :: Text -> Maybe Text
+consumeNumber s = case consumeLeadingDotFloat s of
+  Just rest -> Just rest
+  Nothing   -> consumeUnsignedNumber s
 
 
 isIdentRest :: Char -> Bool
@@ -288,8 +371,16 @@ isIdentRest c = isAlphaNum c || c == '_'
 --
 -- * t'PreBeginUnavailable': unwrapped recursively so the underlying transport
 --   or timeout error is classified directly.
+-- * t'SomeAsyncException': unwrapped so 'AsyncException' constructors
+--   (@\"ThreadKilled\"@, @\"UserInterrupt\"@, @\"StackOverflow\"@,
+--   @\"HeapOverflow\"@) and custom async exception types (e.g.
+--   @\"AsyncCancelled\"@) are distinguished rather than collapsed into
+--   @\"SomeAsyncException\"@.
 -- * v'Database.Bolty.ResponseErrorFailure': the Neo4j error code (e.g.
---   @\"Neo.ClientError.Statement.SyntaxError\"@), never the message text.
+--   @\"Neo.ClientError.Statement.SyntaxError\"@) when it consists solely of
+--   ASCII identifier\/dot characters (@[A-Za-z0-9._-]@); otherwise falls back
+--   to @\"ResponseErrorFailure\"@ so malformed codes or messages can never
+--   inflate metric cardinality.
 -- * All other t'Database.Bolty.Error' constructors: their exact constructor name
 --   (@\"TimeOut\"@, @\"ResetFailed\"@, ...).
 -- * t'Database.Bolty.DecodeError' constructors (e.g. thrown by @bolty-streamly@):
@@ -305,6 +396,8 @@ classifyErrorType :: SomeException -> Text
 classifyErrorType exc
   | Just (PreBeginUnavailable inner) <- fromException exc =
       classifyErrorType inner
+  | Just (SomeAsyncException inner) <- fromException exc =
+      classifyAsyncException inner
   | Just boltErr <- fromException @Bolty.Error exc =
       classifyBoltyError boltErr
   | Just decodeErr <- fromException @Bolty.DecodeError exc =
@@ -313,6 +406,15 @@ classifyErrorType exc
       T.pack (take 80 (show (ioeGetErrorType ioe)))
   | otherwise = case exc of
       SomeException inner -> T.pack (take 80 (show (typeOf inner)))
+
+
+classifyAsyncException :: Typeable e => e -> Text
+classifyAsyncException inner = case cast inner of
+  Just StackOverflow -> "StackOverflow"
+  Just HeapOverflow  -> "HeapOverflow"
+  Just ThreadKilled  -> "ThreadKilled"
+  Just UserInterrupt -> "UserInterrupt"
+  Nothing            -> T.pack (take 80 (show (typeOf inner)))
 
 
 classifyBoltyError :: Bolty.Error -> Text
@@ -326,10 +428,24 @@ classifyBoltyError = \case
   Bolty.WrongMessageFormat _       -> "WrongMessageFormat"
   Bolty.ResponseErrorIgnored       -> "ResponseErrorIgnored"
   Bolty.ResponseErrorFailure code _
-    | T.null code                  -> "ResponseErrorFailure"
-    | otherwise                    -> T.take 80 code
+    | isValidErrorCode code        -> T.take 80 code
+    | otherwise                    -> "ResponseErrorFailure"
   Bolty.InvalidState _ _           -> "InvalidState"
   Bolty.RoutingTableError _        -> "RoutingTableError"
+
+
+isValidErrorCode :: Text -> Bool
+isValidErrorCode code = not (T.null code) && T.all isValidCodeChar code
+
+
+isValidCodeChar :: Char -> Bool
+isValidCodeChar c =
+  (c >= 'A' && c <= 'Z')
+    || (c >= 'a' && c <= 'z')
+    || (c >= '0' && c <= '9')
+    || c == '.'
+    || c == '_'
+    || c == '-'
 
 
 classifyDecodeError :: Bolty.DecodeError -> Text
@@ -350,4 +466,11 @@ classifyDecodeError = \case
 -- 'normalize' that alters fingerprints for existing queries is a major version
 -- bump.
 fingerprint :: Text -> Text
-fingerprint = T.take 12 . TE.decodeLatin1 . B16.encode . SHA256.hash . TE.encodeUtf8 . normalize
+fingerprint = fingerprintNormalized . normalize
+
+
+-- | Compute the 12-character SHA-256 fingerprint directly from a query string
+-- that has already been normalized (via 'normalize'), avoiding a second
+-- normalization pass.
+fingerprintNormalized :: Text -> Text
+fingerprintNormalized = T.take 12 . TE.decodeLatin1 . B16.encode . SHA256.hash . TE.encodeUtf8
