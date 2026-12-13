@@ -10,15 +10,16 @@ description: |-
     on bolty's @Config@ and @PoolConfig@.
 
   * Per-query @Client@ span tracing nested under the ambient trace
-    context, with Cypher statements redacted, sorted parameter keys
-    recorded (never values), and a stable 12-character SHA-256 query
-    fingerprint for grouping traces.
+    context and backdated by bolty's measured round-trip time for accurate
+    waterfall durations, with Cypher statements redacted and capped,
+    sorted parameter keys recorded (never values), and a stable
+    12-character SHA-256 query fingerprint for grouping traces.
 
-  * Pool observable instruments (active connections, lifetime
-    acquisitions, cumulative wait time) for both @BoltPool@ and
-    @RoutingPool@, plus a polymorphic @withQuerySpan@ bracket for
-    real-timing waterfall spans across @IO@, @effectful@, and @mtl@
-    stacks.
+  * Pool observable instruments (active connections, monotonic lifetime
+    acquisitions, monotonic cumulative wait time) for both @BoltPool@ and
+    @RoutingPool@ (including named multi-pool isolation via @pool.name@),
+    plus a polymorphic @withQuerySpan@ active-span bracket across @IO@,
+    @effectful@, and @mtl@ stacks.
 
   Follows the cross-driver instrumentation convention used by
   @hs-opentelemetry-instrumentation-postgresql-simple@: depends on

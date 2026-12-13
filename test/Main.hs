@@ -41,6 +41,7 @@ import           OpenTelemetry.Trace.Core                     (ExceptionClassifi
                                                                SpanContext(..), SpanKind(..),
                                                                SpanStatus(..),
                                                                TracerProviderOptions(..),
+                                                               createTracerProvider,
                                                                emptyTracerProviderOptions)
 
 import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentation,
@@ -125,13 +126,19 @@ normalizeSpec = describe "normalize" $ do
     Internal.normalize "RETURN 1.5e-3, 2E+10, 1e6, .5, 0xDEADBEEF, 0Xff, 0o755, 1_000_000, 0xFF_FF"
       `shouldBe` "RETURN ?, ?, ?, ?, ?, ?, ?, ?, ?"
 
-  it "redacts unary-signed numeric literals after operators/delimiters so sign does not leak or split fingerprints" $ do
+  it "redacts unary-signed numeric literals after operators, delimiters, keywords, and .. slices" $ do
     Internal.normalize "MATCH (n {lat: -37.8, lng: +144.9}) RETURN n"
       `shouldBe` "MATCH (n {lat: ?, lng: ?}) RETURN n"
     Internal.normalize "MATCH (n) WHERE n.x = -5 AND n.y < -.5 RETURN [-1, -0xFF, -0o77, -1.5e-3]"
       `shouldBe` "MATCH (n) WHERE n.x = ? AND n.y < ? RETURN [?, ?, ?, ?]"
+    Internal.normalize "RETURN -5"
+      `shouldBe` "RETURN ?"
+    Internal.normalize "WITH -1 AS x MATCH (n) WHERE n.a AND -2 < n.b RETURN CASE WHEN n.a THEN -1 ELSE -2 END, list[..-1], list[1..-1]"
+      `shouldBe` "WITH ? AS x MATCH (n) WHERE n.a AND ? < n.b RETURN CASE WHEN n.a THEN ? ELSE ? END, list[..?], list[?..?]"
     Internal.fingerprint "MATCH (n {lat: -37.8}) RETURN n"
       `shouldBe` Internal.fingerprint "MATCH (n {lat: 37.8}) RETURN n"
+    Internal.fingerprint "RETURN -5"
+      `shouldBe` Internal.fingerprint "RETURN 5"
 
   it "preserves binary arithmetic operators without eating + or - and stays idempotent" $ do
     Internal.normalize "RETURN 1+x, 10-5, 10 - 5, 10 - -5, (x)-5, a-5, 1-n.y, a+1"
@@ -524,8 +531,8 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
     let rendered = T.pack (show (map (getAttributeMap . rcAttrs) ctrs))
     T.isInfixOf "secret" rendered `shouldBe` False
 
-  it "callbacks swallow synchronous provider failures while propagating asynchronous exceptions" $ liftIO $ do
-    (tp, _sr) <- newSpanRecorder
+  it "callbacks isolate metric failures from span emission, skip span prep when tracing is disabled, and propagate async exceptions" $ liftIO $ do
+    (tp, sr) <- newSpanRecorder
     let throwingMp :: SomeException -> MeterProvider
         throwingMp exc = noopMeterProvider
           { meterProviderGetMeter = \scope -> pure (noopMeter scope)
@@ -539,11 +546,53 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
     instQueryLogger instSync (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta
     instErrorLogger instSync (Bolty.QueryErrorLog "RETURN 1" H.empty 1.0 (toException (Bolty.TimeOut "x")))
     instPoolEventLogger instSync Bolty.PoolValidationFailed
+    -- Even though MeterProvider threw synchronously, spans were still recorded!
+    ended <- drainEndedSpans sr
+    length ended `shouldBe` 2
+
+    -- Disabled tracer (0 processors -> tracerIsEnabled == False) still records metrics cleanly
+    tpDisabled <- createTracerProvider [] emptyTracerProviderOptions
+    (mpRec, mrRec) <- newMetricRecorder
+    instMetricsOnly <- newBoltyInstrumentation tpDisabled mpRec
+    instQueryLogger instMetricsOnly (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 2.0) dummyMeta
+    instErrorLogger instMetricsOnly (Bolty.QueryErrorLog "CREATE (n)" H.empty 1.5 (toException (Bolty.TimeOut "x")))
+    readHistograms mrRec >>= (\hs -> length hs `shouldBe` 5)
+    readCounters mrRec   >>= (\cs -> length cs `shouldBe` 1)
 
     instAsync <- newBoltyInstrumentation tp (throwingMp (toException ThreadKilled))
     r <- try @AsyncException $
       instQueryLogger instAsync (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta
     r `shouldBe` Left ThreadKilled
+
+  it "instErrorLogger honors TracerProvider ExceptionHandler and forwards exceptionAdditionalAttributes" $ liftIO $ do
+    let handler exc
+          | Just IgnoredAppError  <- fromException exc = Just (ExceptionResponse IgnoredException H.empty)
+          | Just RecordedAppError <- fromException exc =
+              Just (ExceptionResponse RecordedException (H.singleton "app.kind" (toAttribute ("recorded" :: Text))))
+          | Just (CustomAppError _) <- fromException exc =
+              Just (ExceptionResponse ErrorException (H.singleton "app.retryable" (toAttribute True)))
+          | otherwise = Nothing
+        opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [handler] }
+    (tp, sr) <- newSpanRecorderWith opts
+    (mp, _mr) <- newMetricRecorder
+    inst <- newBoltyInstrumentation tp mp
+
+    instErrorLogger inst (Bolty.QueryErrorLog "MATCH (n) RETURN n" H.empty 2.0 (toException IgnoredAppError))
+    instErrorLogger inst (Bolty.QueryErrorLog "CREATE (n)"         H.empty 3.0 (toException RecordedAppError))
+    instErrorLogger inst (Bolty.QueryErrorLog "MERGE (n)"          H.empty 4.0 (toException (CustomAppError "secret")))
+
+    ended <- drainEndedSpans sr
+    case ended of
+      [sIgn, sRec, sErr] -> do
+        rsStatus sIgn `shouldBe` Unset
+        lookupAttribute (rsAttributes sIgn) "db.error.type" `shouldBe` Nothing
+        rsStatus sRec `shouldBe` Unset
+        lookupAttribute (rsAttributes sRec) "db.error.type" `shouldBe` Just (toAttribute ("RecordedAppError" :: Text))
+        lookupAttribute (rsAttributes sRec) "app.kind" `shouldBe` Just (toAttribute ("recorded" :: Text))
+        rsStatus sErr `shouldBe` Error "CustomAppError"
+        lookupAttribute (rsAttributes sErr) "db.error.type" `shouldBe` Just (toAttribute ("CustomAppError" :: Text))
+        lookupAttribute (rsAttributes sErr) "app.retryable" `shouldBe` Just (toAttribute True)
+      _ -> expectationFailure "Expected 3 spans"
 
 
 -- ---------------------------------------------------------------------------
@@ -599,10 +648,13 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
         T.isInfixOf "leaked-email" rendered `shouldBe` False
       _ -> expectationFailure "Expected 1 error span"
 
-  it "honors TracerProvider ExceptionHandler (IgnoredException and RecordedException)" $ liftIO $ do
+  it "honors TracerProvider ExceptionHandler (IgnoredException, RecordedException, and exceptionAdditionalAttributes)" $ liftIO $ do
     let handler exc
           | Just IgnoredAppError  <- fromException exc = Just (ExceptionResponse IgnoredException H.empty)
-          | Just RecordedAppError <- fromException exc = Just (ExceptionResponse RecordedException H.empty)
+          | Just RecordedAppError <- fromException exc =
+              Just (ExceptionResponse RecordedException (H.singleton "app.kind" (toAttribute ("recorded" :: Text))))
+          | Just (CustomAppError _) <- fromException exc =
+              Just (ExceptionResponse ErrorException (H.singleton "app.retryable" (toAttribute True)))
           | otherwise = Nothing
         opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [handler] }
     (tp, sr) <- newSpanRecorderWith opts
@@ -613,16 +665,22 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
 
     _ <- try @IgnoredAppError  (withQuerySpan inst "MATCH (n) RETURN n" (throwIO IgnoredAppError))
     _ <- try @RecordedAppError (withQuerySpan inst "CREATE (n)"         (throwIO RecordedAppError))
+    _ <- try @CustomAppError   (withQuerySpan inst "MERGE (n)"          (throwIO (CustomAppError "secret")))
 
     ended <- drainEndedSpans sr
     case ended of
-      [sIgn, sRec] -> do
+      [sIgn, sRec, sErr] -> do
         rsStatus sIgn `shouldBe` Unset
         lookupAttribute (rsAttributes sIgn) "db.error.type" `shouldBe` Nothing
         rsStatus sRec `shouldBe` Unset
         lookupAttribute (rsAttributes sRec) "db.error.type"
           `shouldBe` Just (toAttribute ("RecordedAppError" :: Text))
-      _ -> expectationFailure "Expected 2 spans"
+        lookupAttribute (rsAttributes sRec) "app.kind"
+          `shouldBe` Just (toAttribute ("recorded" :: Text))
+        rsStatus sErr `shouldBe` Error "CustomAppError"
+        lookupAttribute (rsAttributes sErr) "app.retryable"
+          `shouldBe` Just (toAttribute True)
+      _ -> expectationFailure "Expected 3 spans"
 
   it "properly nests parent-child spans and restores outer context on inner exit" $ liftIO $ do
     (inst, sr, _mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }

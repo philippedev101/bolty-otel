@@ -175,7 +175,9 @@ type PrevTok :: Type
 data PrevTok
   = PrevOp
   | PrevIdent
+  | PrevKeyword
   | PrevDot
+  | PrevRange
   | PrevVal
   | PrevSpace
   deriving stock (Eq)
@@ -187,8 +189,9 @@ data PrevTok
 --   comment text cannot leak user data or disturb quoting.
 -- * Single-quoted and double-quoted string literals (escape-aware) and numeric
 --   literals (decimal, float, scientific notation, hex @0x...@, octal @0o...@,
---   underscore-grouped, and unary-signed literals after operators\/delimiters
---   such as @{lat: -37.8}@ or @WHERE x = -5@) become @?@.
+--   underscore-grouped, and unary-signed literals after operators, delimiters,
+--   range @..@, or Cypher expression keywords such as @{lat: -37.8}@,
+--   @WHERE x = -5@, @RETURN -1@, @list[..-1]@) become @?@.
 -- * @$paramName@ parameter slots, backtick-quoted identifiers (including
 --   doubled-backtick escapes and internal spaces), and digits embedded in
 --   identifiers (@n1@, @x42@) are preserved verbatim.
@@ -216,11 +219,13 @@ normalize = go PrevOp False False mempty
       acc <> (if needSp && hadOut then TLB.singleton ' ' else mempty) <> b
 
     afterSpace :: PrevTok -> PrevTok
-    afterSpace PrevOp = PrevOp
-    afterSpace _      = PrevSpace
+    afterSpace PrevOp      = PrevOp
+    afterSpace PrevKeyword = PrevOp
+    afterSpace PrevRange   = PrevOp
+    afterSpace _           = PrevSpace
 
     go :: PrevTok -> Bool -> Bool -> TLB.Builder -> Text -> Text
-    go prev needSp hadOut acc s = case T.uncons s of
+    go !prev !needSp !hadOut !acc s = case T.uncons s of
       Nothing -> TL.toStrict (TLB.toLazyText acc)
       Just (c, rest)
         | isSpace c ->
@@ -241,7 +246,7 @@ normalize = go PrevOp False False mempty
         | c == '$' ->
             let (ident, rest') = T.span isIdentRest rest
             in go PrevIdent False True (emit needSp hadOut acc (TLB.singleton '$' <> TLB.fromText ident)) rest'
-        | (c == '-' || c == '+') && prev == PrevOp
+        | (c == '-' || c == '+') && (prev == PrevOp || prev == PrevRange)
         , Just rest' <- consumeNumber rest ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
         | c == '.' && (prev == PrevOp || prev == PrevSpace)
@@ -252,17 +257,44 @@ normalize = go PrevOp False False mempty
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
         | isAlpha c || c == '_' ->
             let (ident, rest') = T.span isIdentRest s
-            in go PrevIdent False True (emit needSp hadOut acc (TLB.fromText ident)) rest'
+                nextPrev = if isExprKeyword ident then PrevKeyword else PrevIdent
+            in go nextPrev False True (emit needSp hadOut acc (TLB.fromText ident)) rest'
         | isDigit c ->
             go PrevIdent False True (emit needSp hadOut acc (TLB.singleton c)) rest
         | c == '.' ->
-            go PrevDot False True (emit needSp hadOut acc (TLB.singleton '.')) rest
+            let nextPrev = case prev of
+                  PrevDot -> PrevRange
+                  _       -> PrevDot
+            in go nextPrev False True (emit needSp hadOut acc (TLB.singleton '.')) rest
         | c == ')' || c == ']' || c == '}' || c == '?' ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton c)) rest
         | isOperatorOrOpenDelim c ->
             go PrevOp False True (emit needSp hadOut acc (TLB.singleton c)) rest
         | otherwise ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton c)) rest
+
+
+isExprKeyword :: Text -> Bool
+isExprKeyword t =
+  T.length t <= 6 && HS.member (T.map toUpper t) exprKeywords
+
+
+exprKeywords :: HS.HashSet Text
+exprKeywords = HS.fromList
+  [ "AND"
+  , "CASE"
+  , "ELSE"
+  , "IN"
+  , "NOT"
+  , "OR"
+  , "RETURN"
+  , "THEN"
+  , "WHEN"
+  , "WHERE"
+  , "WITH"
+  , "XOR"
+  , "YIELD"
+  ]
 
 
 isOperatorOrOpenDelim :: Char -> Bool
@@ -292,7 +324,7 @@ takeBacktick s = case T.uncons s of
     in (TL.toStrict (TLB.toLazyText b), remaining)
   _ -> (T.empty, s)
   where
-    go acc cur = case T.breakOn "`" cur of
+    go !acc cur = case T.breakOn "`" cur of
       (chunk, rest) -> case T.uncons rest of
         Nothing -> (acc <> TLB.fromText chunk, T.empty)
         Just (_, afterOne) -> case T.uncons afterOne of

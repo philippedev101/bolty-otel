@@ -67,9 +67,9 @@ import           Data.Word                        (Word64)
 
 import qualified Database.Bolty                   as Bolty
 
-import           OpenTelemetry.Attributes         (Attributes, AttrsBuilder, addAttributesFromBuilder,
-                                                   attr, buildAttrs, defaultAttributeLimits,
-                                                   emptyAttributes, optAttr)
+import           OpenTelemetry.Attributes         (AttributeMap, Attributes, AttrsBuilder,
+                                                   addAttributesFromBuilder, attr, buildAttrs,
+                                                   defaultAttributeLimits, emptyAttributes, optAttr)
 import           OpenTelemetry.Common             (Timestamp(..), timestampToNanoseconds)
 import qualified OpenTelemetry.Context            as OTelCtx
 import qualified OpenTelemetry.Context.ThreadLocal as Ctx
@@ -86,7 +86,7 @@ import           OpenTelemetry.Trace.Core         (ExceptionClassification(..),
                                                    TracerProvider, createSpanWithoutCallStack,
                                                    defaultSpanArguments, endSpan, getTimestamp,
                                                    getTracer, resolveException, setStatus,
-                                                   tracerOptions)
+                                                   tracerIsEnabled, tracerOptions)
 import qualified OpenTelemetry.Trace.Core         as OTel
 
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
@@ -271,15 +271,16 @@ newBoltyInstrumentationWith opts tp mp = do
 -- observability issues can never abort an already-succeeded query;
 -- asynchronous exceptions still propagate.
 instQueryLogger :: BoltyInstrumentation -> Bolty.QueryLog -> Bolty.QueryMeta -> IO ()
-instQueryLogger inst ql meta = swallowSync $ do
+instQueryLogger inst ql meta = do
   let op    = Internal.leadingClause ql.qlCypher
       attrs = opAttrsExplicit op
-  histogramRecord (biDurationHist inst)    ql.qlClientTime                 attrs
-  histogramRecord (biServerFirstHist inst) (fromIntegral ql.qlServerFirst) attrs
-  histogramRecord (biServerLastHist inst)  (fromIntegral ql.qlServerLast)  attrs
-  histogramRecord (biRowsHist inst)        (fromIntegral ql.qlRowCount)    attrs
+  swallowSync $ do
+    histogramRecord (biDurationHist inst)    ql.qlClientTime                 attrs
+    histogramRecord (biServerFirstHist inst) (fromIntegral ql.qlServerFirst) attrs
+    histogramRecord (biServerLastHist inst)  (fromIntegral ql.qlServerLast)  attrs
+    histogramRecord (biRowsHist inst)        (fromIntegral ql.qlRowCount)    attrs
 
-  when (biEmitCallbackSpans inst) $ do
+  when (biEmitCallbackSpans inst && tracerIsEnabled (biTracer inst)) $ swallowSync $ do
     ctx   <- Ctx.getContext
     endTs <- getTimestamp
     let startTs  = backdateTimestamp endTs ql.qlClientTime
@@ -296,32 +297,45 @@ instQueryLogger inst ql meta = swallowSync $ do
 -- Records the duration histogram (so error and success latency remain
 -- comparable per @db.operation@), increments @db.client.operation.errors@
 -- labelled by @db.error.type@ (via 'OpenTelemetry.Instrumentation.Bolty.Internal.classifyErrorType'), and when
--- 'bioEmitCallbackSpans' is 'True' emits an error @Client@-kind span backdated
--- by @qelClientTime@ carrying the redacted statement, fingerprint, optional
--- sorted parameter keys (never values), and @db.error.type@.
+-- 'bioEmitCallbackSpans' is 'True' (and tracing is enabled) emits a
+-- @Client@-kind span backdated by @qelClientTime@ carrying the redacted
+-- statement, fingerprint, optional sorted parameter keys (never values), and
+-- error metadata governed by 'resolveException' on the configured 'Tracer'
+-- (including any additional attributes from a host
+-- t'OpenTelemetry.Trace.Core.ExceptionHandler').
 --
 -- Captures regular queries, @bolty-streamly@ streaming failures, and
 -- @BEGIN@\/@COMMIT@\/@ROLLBACK@ control failures emitted by @bolty@.
--- Synchronous exceptions from the OTel provider are swallowed; asynchronous
--- exceptions still propagate.
+-- Metric recording and span emission are guarded independently against
+-- synchronous provider exceptions; asynchronous exceptions still propagate.
 instErrorLogger :: BoltyInstrumentation -> Bolty.QueryErrorLog -> IO ()
-instErrorLogger inst qel = swallowSync $ do
+instErrorLogger inst qel = do
   let op        = Internal.leadingClause qel.qelCypher
       errorType = Internal.classifyErrorType qel.qelError
       attrs     = opErrorAttrs op errorType
-  histogramRecord (biDurationHist inst) qel.qelClientTime attrs
-  counterAdd      (biErrorsCounter inst) 1 attrs
+  swallowSync $ do
+    histogramRecord (biDurationHist inst) qel.qelClientTime attrs
+    counterAdd      (biErrorsCounter inst) 1 attrs
 
-  when (biEmitCallbackSpans inst) $ do
+  when (biEmitCallbackSpans inst && tracerIsEnabled (biTracer inst)) $ swallowSync $ do
+    let exResp = resolveException (biTracer inst) qel.qelError
     ctx   <- Ctx.getContext
     endTs <- getTimestamp
-    let startTs  = backdateTimestamp endTs qel.qelClientTime
-        spanArgs = querySpanArgs op qel.qelCypher (paramKeys qel.qelParameters) Nothing
-                     (Just startTs)
-                     (attr "db.error.type" errorType)
+    let startTs    = backdateTimestamp endTs qel.qelClientTime
+        extraAttrs = case exResp of
+          ExceptionResponse IgnoredException _ -> mempty
+          ExceptionResponse _ extraMap ->
+            attr "db.error.type" errorType <> attributeMapBuilder extraMap
+        spanArgs   = querySpanArgs op qel.qelCypher (paramKeys qel.qelParameters) Nothing
+                       (Just startTs)
+                       extraAttrs
     mask_ $ do
       sp <- createSpanWithoutCallStack (biTracer inst) ctx op spanArgs
-      setStatus sp (Error errorType) `finally` endSpan sp (Just endTs)
+      case exResp of
+        ExceptionResponse ErrorException _ ->
+          setStatus sp (Error errorType) `finally` endSpan sp (Just endTs)
+        _ ->
+          endSpan sp (Just endTs)
 
 
 -- | Callback for t'Database.Bolty.PoolConfig'\'s @poolEventLogger@.
@@ -401,12 +415,14 @@ withQuerySpan inst cypher action = do
             ExitCaseException exc ->
               case resolveException (biTracer inst) exc of
                 ExceptionResponse IgnoredException _ -> pure ()
-                ExceptionResponse RecordedException _ -> do
+                ExceptionResponse RecordedException extraAttrs -> do
                   let errType = Internal.classifyErrorType exc
                   OTel.addAttribute sp ("db.error.type" :: Text) errType
-                ExceptionResponse ErrorException _ -> do
+                  unless (H.null extraAttrs) (OTel.addAttributes sp extraAttrs)
+                ExceptionResponse ErrorException extraAttrs -> do
                   let errType = Internal.classifyErrorType exc
                   OTel.addAttribute sp ("db.error.type" :: Text) errType
+                  unless (H.null extraAttrs) (OTel.addAttributes sp extraAttrs)
                   setStatus sp (Error errType)
             ExitCaseSuccess _ -> pure ()
             ExitCaseAbort     -> pure ()
@@ -478,27 +494,31 @@ registerRoutingPoolMetricsNamed inst poolName rp =
   registerCounterSource inst (nonEmptyText poolName) (Bolty.routingPoolCounters rp)
 
 
--- | Monotonic tracker protecting cumulative OTel t'ObservableCounter's from
--- ever decreasing (e.g. when a t'Database.Bolty.RoutingPool' evicts a server
--- pool or is destroyed prior to callback unregistration).
+-- | Strict monotonic tracker protecting cumulative OTel t'ObservableCounter's
+-- from ever decreasing (e.g. when a t'Database.Bolty.RoutingPool' evicts a
+-- server pool or is destroyed prior to callback unregistration). Uses a
+-- top-level strict 2-constructor ADT (not @Maybe@) so @atomicModifyIORef'@
+-- forces both @Int64@ fields on every scrape even if @observe@ is lazy\/noop.
 type MonotonicState :: Type
-data MonotonicState = MonotonicState !Int64 !Int64
+data MonotonicState
+  = MonotonicInit
+  | MonotonicRunning !Int64 !Int64
 
 
-newMonotonicRef :: IO (IORef (Maybe MonotonicState))
-newMonotonicRef = newIORef Nothing
+newMonotonicRef :: IO (IORef MonotonicState)
+newMonotonicRef = newIORef MonotonicInit
 
 
-stepMonotonic :: IORef (Maybe MonotonicState) -> Int64 -> IO Int64
+stepMonotonic :: IORef MonotonicState -> Int64 -> IO Int64
 stepMonotonic ref rawVal =
-  let cur = max 0 rawVal
+  let !cur = max 0 rawVal
   in atomicModifyIORef' ref $ \case
-       Nothing ->
-         (Just (MonotonicState cur cur), cur)
-       Just (MonotonicState prevRaw prevCum) ->
-         let delta  = if cur >= prevRaw then cur - prevRaw else 0
-             newCum = if prevCum > maxBound - delta then maxBound else prevCum + delta
-         in (Just (MonotonicState cur newCum), newCum)
+       MonotonicInit ->
+         (MonotonicRunning cur cur, cur)
+       MonotonicRunning prevRaw prevCum ->
+         let !delta  = if cur >= prevRaw then cur - prevRaw else 0
+             !newCum = if prevCum > maxBound - delta then maxBound else prevCum + delta
+         in (MonotonicRunning cur newCum, newCum)
 
 
 registerCounterSource
@@ -611,6 +631,12 @@ nonEmptyText :: Text -> Maybe Text
 nonEmptyText t
   | T.null t  = Nothing
   | otherwise = Just t
+
+
+-- | Convert a raw 'AttributeMap' (e.g. from t'ExceptionResponse') into an
+-- 'AttrsBuilder'.
+attributeMapBuilder :: AttributeMap -> AttrsBuilder
+attributeMapBuilder = H.foldrWithKey (\k v acc -> attr k v <> acc) mempty
 
 
 -- | Build an 'Attributes' collection from an 'AttrsBuilder' using
