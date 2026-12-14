@@ -10,7 +10,7 @@ import           Control.Monad                                (forM, forM_, repl
 import           Control.Monad.IO.Class                       (liftIO)
 import           Data.Int                                     (Int64)
 import           Data.IORef                                   (newIORef, readIORef, writeIORef)
-import qualified Data.HashMap.Lazy                            as H
+import qualified Data.HashMap.Strict                          as H
 import           Data.Text                                    (Text)
 import qualified Data.Text                                    as T
 import qualified Data.Vector                                  as V
@@ -27,14 +27,15 @@ import           OpenTelemetry.Attributes                     (lookupAttribute, 
 import           OpenTelemetry.Metric.Core                    (InstrumentKind(..), Meter(..),
                                                                MeterProvider(..),
                                                                ObservableCallbackHandle(..),
-                                                               ObservableCounter(..))
+                                                               ObservableCounter(..),
+                                                               ObservableGauge(..))
 import           OpenTelemetry.Trace.Core                     (SpanStatus(..))
 
 import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentationOptions(..),
                                                                defaultBoltyInstrumentationOptions,
-                                                               instErrorLogger,
                                                                instPoolEventLogger,
-                                                               instQueryLogger,
+                                                               instrumentConfig,
+                                                               instrumentPoolConfig,
                                                                newBoltyInstrumentation,
                                                                registerPoolMetrics,
                                                                registerPoolMetricsNamed,
@@ -56,9 +57,16 @@ import           Test.Otel.Recorder                           (RecordedCounter(.
 
 integrationSpec :: TopSpec
 integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl" $ do
-  it "wires BoltPool observables, instQueryLogger, instErrorLogger, and withQuerySpan across BoltM and BoltMtl" $ liftIO $ do
+  it "wires BoltPool observables, instrumentConfig (query/error/notification), instrumentPoolConfig, and withQuerySpan across BoltM and BoltMtl" $ liftIO $ do
     (inst, sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
-    let handler (0x01, _) = pure [mkSuccess H.empty]
+    let mockNotif = PsDictionary $ H.fromList
+          [ ("code",        PsString "Neo.ClientNotification.Statement.CartesianProduct")
+          , ("title",       PsString "Cartesian product secret")
+          , ("description", PsString "secret query detail")
+          , ("severity",    PsString "WARNING")
+          , ("category",    PsString "PERFORMANCE")
+          ]
+        handler (0x01, _) = pure [mkSuccess H.empty]
         handler (0x6A, _) = pure [mkSuccess H.empty]
         handler (0x0F, _) = pure [mkSuccess H.empty]
         handler (0x10, fs) = case fs V.!? 0 of
@@ -68,18 +76,19 @@ integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl
             pure [mkSuccess (H.fromList [("fields", PsList (V.singleton (PsString "x"))), ("t_first", PsInteger 2)])]
         handler (0x3F, _) = pure
           [ mkRecord [PsInteger 99]
-          , mkSuccess (H.fromList [("t_last", PsInteger 5), ("type", PsString "r"), ("db", PsString "neo4j")])
+          , mkSuccess (H.fromList
+              [ ("t_last",        PsInteger 5)
+              , ("type",          PsString "r")
+              , ("db",            PsString "neo4j")
+              , ("notifications", PsList (V.singleton mockNotif))
+              ])
           ]
         handler _ = pure [mkSuccess H.empty]
 
     withMockBolt handler $ \port -> do
-      vc <- mkLoopbackConfig port $ \c -> c
-        { Bolty.queryLogger      = Just (instQueryLogger inst)
-        , Bolty.queryErrorLogger = Just (instErrorLogger inst)
-        }
-      let pc = Bolty.defaultPoolConfig
+      vc <- mkLoopbackConfig port (instrumentConfig inst)
+      let pc = instrumentPoolConfig inst Bolty.defaultPoolConfig
             { Bolty.validationStrategy = Bolty.NeverPing
-            , Bolty.poolEventLogger    = Just (instPoolEventLogger inst)
             }
       bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \pool -> do
         handle <- registerPoolMetrics inst pool
@@ -119,11 +128,19 @@ integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl
     hists <- readHistograms mr
     length hists `shouldBe` 9
     ctrs <- readCounters mr
-    map (\c -> (rcName c, rcDelta c)) ctrs `shouldBe` [("db.client.operation.errors", 1)]
+    map (\c -> (rcName c, rcDelta c)) ctrs `shouldBe`
+      [ ("db.client.notifications",    1)
+      , ("db.client.notifications",    1)
+      , ("db.client.operation.errors", 1)
+      ]
     case ctrs of
-      [c] -> lookupAttribute (rcAttrs c) "db.error.type"
-        `shouldBe` Just (toAttribute ("Neo.ClientError.Statement.SyntaxError" :: Text))
-      _ -> expectationFailure "Expected 1 error counter"
+      [n1, _n2, errCtr] -> do
+        lookupAttribute (rcAttrs n1) "severity" `shouldBe` Just (toAttribute ("warning" :: Text))
+        lookupAttribute (rcAttrs n1) "code"
+          `shouldBe` Just (toAttribute ("Neo.ClientNotification.Statement.CartesianProduct" :: Text))
+        lookupAttribute (rcAttrs errCtr) "db.error.type"
+          `shouldBe` Just (toAttribute ("Neo.ClientError.Statement.SyntaxError" :: Text))
+      _ -> expectationFailure "Expected 2 notification counters + 1 error counter"
 
     ended <- drainEndedSpans sr
     map rsName ended `shouldBe` ["RETURN", "MATCH", "unknown"]
@@ -348,6 +365,88 @@ integrationSpec = describe "end-to-end BoltPool, RoutingPool, BoltM, and BoltMtl
             Right _ -> expectationFailure ("Expected registerPoolMetrics to throw on " <> T.unpack failingName)
           -- Every previously registered callback must have been unregistered on rollback
           collectObservables mr >>= (`shouldBe` [])
+
+  it "silences pool observable callbacks after unregister and rollback even when the SDK's unregisterObservableCallback is a no-op" $ liftIO $ do
+    let noopUnregisterMp :: Maybe Text -> MeterProvider -> MeterProvider
+        noopUnregisterMp mFailName baseMp = baseMp
+          { meterProviderGetMeter = \scope -> do
+              m <- meterProviderGetMeter baseMp scope
+              pure m
+                { meterCreateObservableGaugeInt64 = \name mUnit mDesc adv initCbs -> do
+                    g <- meterCreateObservableGaugeInt64 m name mUnit mDesc adv initCbs
+                    pure g
+                      { observableGaugeRegisterCallback = \cb -> do
+                          _ <- observableGaugeRegisterCallback g cb
+                          pure (ObservableCallbackHandle (pure ()))
+                      }
+                , meterCreateObservableCounterInt64 = \name mUnit mDesc adv initCbs -> do
+                    ctr <- meterCreateObservableCounterInt64 m name mUnit mDesc adv initCbs
+                    pure ctr
+                      { observableCounterRegisterCallback = \cb ->
+                          if Just name == mFailName
+                            then throwIO (userError ("reg fail: " <> T.unpack name))
+                            else do
+                              _ <- observableCounterRegisterCallback ctr cb
+                              pure (ObservableCallbackHandle (pure ()))
+                      }
+                }
+          }
+    withRefusingPort $ \port -> do
+      vc <- mkLoopbackConfig port id
+      let pc = Bolty.defaultPoolConfig { Bolty.validationStrategy = Bolty.NeverPing }
+      bracket (Bolty.createPool vc pc) Bolty.destroyPool $ \pool -> do
+        -- Normal unregister when underlying SDK handle is a no-op
+        (tp, _sr) <- newSpanRecorder
+        (mp, mr)  <- newMetricRecorder
+        inst <- newBoltyInstrumentation tp (noopUnregisterMp Nothing mp)
+        handle <- registerPoolMetrics inst pool
+        obsBefore <- collectObservables mr
+        length obsBefore `shouldBe` 3
+        unregisterObservableCallback handle
+        -- Even though the underlying recorder still invokes all 3 callbacks,
+        -- stateRef == Nothing prevents any observation from being emitted!
+        collectObservables mr >>= (`shouldBe` [])
+
+        -- Partial-registration rollback when underlying SDK handle is a no-op
+        (mpFail, mrFail) <- newMetricRecorder
+        instFail <- newBoltyInstrumentation tp (noopUnregisterMp (Just "db.client.connection.wait_time") mpFail)
+        r <- try @SomeException (registerPoolMetrics instFail pool)
+        case r of
+          Left _  -> pure ()
+          Right _ -> expectationFailure "Expected partial registration to throw"
+        collectObservables mrFail >>= (`shouldBe` [])
+
+        -- Rollback preserves original registration exception even if rollback unregister throws synchronously
+        let throwingRollbackMp baseMp = baseMp
+              { meterProviderGetMeter = \scope -> do
+                  m <- meterProviderGetMeter baseMp scope
+                  pure m
+                    { meterCreateObservableGaugeInt64 = \name mUnit mDesc adv initCbs -> do
+                        g <- meterCreateObservableGaugeInt64 m name mUnit mDesc adv initCbs
+                        pure g
+                          { observableGaugeRegisterCallback = \cb -> do
+                              _ <- observableGaugeRegisterCallback g cb
+                              pure (ObservableCallbackHandle (throwIO (userError "rollback unreg boom")))
+                          }
+                    , meterCreateObservableCounterInt64 = \name mUnit mDesc adv initCbs -> do
+                        ctr <- meterCreateObservableCounterInt64 m name mUnit mDesc adv initCbs
+                        pure ctr
+                          { observableCounterRegisterCallback = \cb ->
+                              if name == "db.client.connection.wait_time"
+                                then throwIO (userError "original-reg-fail")
+                                else do
+                                  _ <- observableCounterRegisterCallback ctr cb
+                                  pure (ObservableCallbackHandle (throwIO (userError "rollback unreg boom")))
+                          }
+                    }
+              }
+        (mpRb, mrRb) <- newMetricRecorder
+        instRb <- newBoltyInstrumentation tp (throwingRollbackMp mpRb)
+        rRb <- try @SomeException (registerPoolMetrics instRb pool)
+        case rRb of
+          Left e  -> T.isInfixOf "original-reg-fail" (T.pack (show e)) `shouldBe` True
+          Right _ -> expectationFailure "Expected original registration exception"
+        collectObservables mrRb >>= (`shouldBe` [])
 
 
 -- | Bind an ephemeral loopback TCP socket without calling 'NS.listen' so the

@@ -9,8 +9,10 @@ module OpenTelemetry.Instrumentation.Bolty.Internal
   , normalize
   , fingerprint
   , fingerprintNormalized
-    -- * Exception classification
+    -- * Exception and notification classification
   , classifyErrorType
+  , classifyNotificationSeverity
+  , classifyNotificationCode
     -- * Histogram bucket layouts
   , defaultLatencyBucketsMs
   , defaultRowBuckets
@@ -28,6 +30,7 @@ import           Data.Char                (isAlpha, isAlphaNum, isAscii, isDigit
                                            isOctDigit, isSpace, toUpper)
 import qualified Data.HashSet             as HS
 import           Data.Kind                (Type)
+import qualified Data.PackStream          as PS
 import           Data.Text                (Text)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as TE
@@ -127,6 +130,7 @@ knownLeadingClauses = HS.fromList
   , "FINISH"
   , "FOREACH"
   , "GRANT"
+  , "INSERT"
   , "LET"
   , "LOAD"
   , "MATCH"
@@ -187,7 +191,6 @@ instrumentationLibraryVersion = T.pack (showVersion Paths_bolty_otel.version)
 type PrevTok :: Type
 data PrevTok
   = PrevOp
-  | PrevIdent
   | PrevKeyword
   | PrevDot
   | PrevRange
@@ -253,25 +256,23 @@ normalize = go PrevOp False False mempty
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) (skipQuoted c rest)
         | c == '`' ->
             let (chunk, rest') = takeBacktick s
-            in go PrevIdent False True (emit needSp hadOut acc (TLB.fromText chunk)) rest'
+            in go PrevVal False True (emit needSp hadOut acc (TLB.fromText chunk)) rest'
         | c == '$' ->
             let (ident, rest') = T.span isIdentRest rest
-            in go PrevIdent False True (emit needSp hadOut acc (TLB.singleton '$' <> TLB.fromText ident)) rest'
+            in go PrevVal False True (emit needSp hadOut acc (TLB.singleton '$' <> TLB.fromText ident)) rest'
         | (c == '-' || c == '+') && (prev == PrevOp || prev == PrevRange)
         , Just rest' <- consumeNumber rest ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
         | c == '.' && (prev == PrevOp || prev == PrevSpace)
         , Just rest' <- consumeLeadingDotFloat s ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
-        | isDigit c && prev /= PrevIdent
+        | isDigit c
         , Just rest' <- consumeUnsignedNumber s ->
             go PrevVal False True (emit needSp hadOut acc (TLB.singleton '?')) rest'
         | isAlpha c || c == '_' ->
             let (ident, rest') = T.span isIdentRest s
-                nextPrev = if prev /= PrevDot && isExprKeyword ident then PrevKeyword else PrevIdent
+                nextPrev = if prev /= PrevDot && isExprKeyword ident then PrevKeyword else PrevVal
             in go nextPrev False True (emit needSp hadOut acc (TLB.fromText ident)) rest'
-        | isDigit c ->
-            go PrevIdent False True (emit needSp hadOut acc (TLB.singleton c)) rest
         | c == '.' ->
             let nextPrev = case prev of
                   PrevDot -> PrevRange
@@ -422,10 +423,16 @@ isIdentRest c = isAlphaNum c || c == '_'
 --   ASCII identifier\/dot characters (@[A-Za-z0-9._-]@); otherwise falls back
 --   to @\"ResponseErrorFailure\"@ so malformed codes or messages can never
 --   inflate metric cardinality.
+-- * v'Database.Bolty.CannotReadResponse': @\"CannotReadResponse.\<Constructor\>\"@
+--   distinguishing each t'Data.PackStream.PackStreamError' wire failure mode
+--   (e.g. @\"CannotReadResponse.UnexpectedEOF\"@,
+--   @\"CannotReadResponse.DepthLimitExceeded\"@) without leaking payloads.
 -- * All other t'Database.Bolty.Error' constructors: their exact constructor name
 --   (@\"TimeOut\"@, @\"ResetFailed\"@, ...).
 -- * t'Database.Bolty.DecodeError' constructors (e.g. thrown by @bolty-streamly@):
 --   @\"DecodeError.\<Constructor\>\"@.
+-- * Standalone t'Data.PackStream.PackStreamError' exceptions:
+--   @\"PackStreamError.\<Constructor\>\"@.
 -- * 'IOException': the finite t'System.IO.Error.IOErrorType' name (never file
 --   paths or error text).
 -- * Any other exception: its Haskell type name via 'typeOf' (never @show@ or
@@ -443,6 +450,8 @@ classifyErrorType exc
       classifyBoltyError boltErr
   | Just decodeErr <- fromException @Bolty.DecodeError exc =
       classifyDecodeError decodeErr
+  | Just psErr <- fromException @PS.PackStreamError exc =
+      "PackStreamError." <> packStreamErrorName psErr
   | Just ioe <- fromException @IOException exc =
       T.pack (take 80 (show (ioeGetErrorType ioe)))
   | otherwise = case exc of
@@ -450,12 +459,13 @@ classifyErrorType exc
 
 
 classifyAsyncException :: Typeable e => e -> Text
-classifyAsyncException inner = case cast inner of
-  Just StackOverflow -> "StackOverflow"
-  Just HeapOverflow  -> "HeapOverflow"
-  Just ThreadKilled  -> "ThreadKilled"
-  Just UserInterrupt -> "UserInterrupt"
-  Nothing            -> T.pack (take 80 (show (typeOf inner)))
+classifyAsyncException inner
+  | Just (SomeAsyncException nested) <- cast inner = classifyAsyncException nested
+  | Just StackOverflow               <- cast inner = "StackOverflow"
+  | Just HeapOverflow                <- cast inner = "HeapOverflow"
+  | Just ThreadKilled                <- cast inner = "ThreadKilled"
+  | Just UserInterrupt               <- cast inner = "UserInterrupt"
+  | otherwise                                      = T.pack (take 80 (show (typeOf inner)))
 
 
 classifyBoltyError :: Bolty.Error -> Text
@@ -464,19 +474,22 @@ classifyBoltyError = \case
   Bolty.AuthentificationFailed     -> "AuthentificationFailed"
   Bolty.UnsupportedServerVersion _ -> "UnsupportedServerVersion"
   Bolty.ResetFailed                -> "ResetFailed"
-  Bolty.CannotReadResponse _       -> "CannotReadResponse"
+  Bolty.CannotReadResponse psErr   -> "CannotReadResponse." <> packStreamErrorName psErr
   Bolty.ResponseErrorRecords       -> "ResponseErrorRecords"
   Bolty.WrongMessageFormat _       -> "WrongMessageFormat"
   Bolty.ResponseErrorIgnored       -> "ResponseErrorIgnored"
   Bolty.ResponseErrorFailure code _
-    | isValidErrorCode code        -> T.take 80 code
+    | isValidCode code             -> T.take 80 code
     | otherwise                    -> "ResponseErrorFailure"
   Bolty.InvalidState _ _           -> "InvalidState"
   Bolty.RoutingTableError _        -> "RoutingTableError"
 
 
-isValidErrorCode :: Text -> Bool
-isValidErrorCode code = not (T.null code) && T.all isValidCodeChar code
+isValidCode :: Text -> Bool
+isValidCode code =
+  not (T.null code)
+    && T.compareLength code 256 /= GT
+    && T.all isValidCodeChar code
 
 
 isValidCodeChar :: Char -> Bool
@@ -490,6 +503,45 @@ classifyDecodeError = \case
   Bolty.MissingField _       -> "DecodeError.MissingField"
   Bolty.IndexOutOfBounds _ _ -> "DecodeError.IndexOutOfBounds"
   Bolty.EmptyResultSet       -> "DecodeError.EmptyResultSet"
+  Bolty.DecodeFailure _      -> "DecodeError.DecodeFailure"
+
+
+packStreamErrorName :: PS.PackStreamError -> Text
+packStreamErrorName = \case
+  PS.UnexpectedEOF                -> "UnexpectedEOF"
+  PS.TrailingBytes _              -> "TrailingBytes"
+  PS.ReservedTag _                -> "ReservedTag"
+  PS.InvalidUtf8                  -> "InvalidUtf8"
+  PS.DepthLimitExceeded _         -> "DepthLimitExceeded"
+  PS.LengthExceedsInput _ _       -> "LengthExceedsInput"
+  PS.TypeMismatch _ _             -> "TypeMismatch"
+  PS.IntOutOfRange _ _            -> "IntOutOfRange"
+  PS.MissingKey _                 -> "MissingKey"
+  PS.StructureTooLarge _          -> "StructureTooLarge"
+  PS.StructureArityMismatch _ _ _ -> "StructureArityMismatch"
+  PS.SizeLimitExceeded _ _        -> "SizeLimitExceeded"
+  PS.DecodeFailure _              -> "DecodeFailure"
+
+
+-- | Map a t'Database.Bolty.Severity' to a fixed, low-cardinality lowercase
+-- metric label (@\"warning\"@, @\"information\"@, or @\"unknown\"@). The raw
+-- text inside v'Database.Bolty.SevUnknown' is never exported.
+classifyNotificationSeverity :: Bolty.Severity -> Text
+classifyNotificationSeverity = \case
+  Bolty.SevWarning     -> "warning"
+  Bolty.SevInformation -> "information"
+  Bolty.SevUnknown _   -> "unknown"
+
+
+-- | Validate and cap a Neo4j notification code (e.g.
+-- @\"Neo.ClientNotification.Statement.CartesianProduct\"@ or a GQL status
+-- code) for safe use as a metric attribute. Codes consisting solely of ASCII
+-- @[A-Za-z0-9._-]@ characters are kept (capped at 80 characters); empty or
+-- malformed codes fall back to @\"unknown\"@.
+classifyNotificationCode :: Text -> Text
+classifyNotificationCode code
+  | isValidCode code = T.take 80 code
+  | otherwise        = "unknown"
 
 
 -- | Stable 12-character SHA-256 fingerprint of the normalized query. Used

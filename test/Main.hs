@@ -1,30 +1,27 @@
 module Main (main) where
 
 import           Control.Exception                            (AsyncException(..), ErrorCall(..),
-                                                               Exception, SomeAsyncException(..),
-                                                               SomeException, fromException, throw,
-                                                               throwIO, toException, try)
+                                                               Exception, SomeException,
+                                                               fromException, throw, throwIO,
+                                                               toException, try)
 import           Control.Monad                                (forM_)
 import           Control.Monad.Except                         (ExceptT, runExceptT, throwError)
 import           Control.Monad.IO.Class                       (liftIO)
-import           Data.Char                                    (isHexDigit, isUpper)
+import           Data.Default                                 (def)
 import           Data.Int                                     (Int64)
 import           Data.IORef                                   (modifyIORef', newIORef, readIORef,
                                                                writeIORef)
-import qualified Data.HashMap.Lazy                            as H
+import qualified Data.HashMap.Strict                          as H
 import           Data.Kind                                    (Type)
 import qualified Data.List                                    as L
+import           Data.PackStream.Ps                           (Ps(..))
 import           Data.Text                                    (Text)
 import qualified Data.Text                                    as T
 import qualified Data.Vector                                  as V
-import           System.IO.Error                              (doesNotExistErrorType, mkIOError)
 
 import           Test.Sandwich
 
-import           Data.PackStream.Ps                           (Ps(..))
 import qualified Database.Bolty                               as Bolty
-import qualified Database.Bolty.Connection.Type               as BoltyCT
-import           Database.Bolty.Pool                          (PreBeginUnavailable(..))
 
 import           OpenTelemetry.Attributes                     (Attributes, getAttributeMap,
                                                                lookupAttribute, toAttribute)
@@ -47,18 +44,24 @@ import           OpenTelemetry.Trace.Core                     (ExceptionClassifi
                                                                TracerProviderOptions(..),
                                                                createTracerProvider,
                                                                emptyTracerProviderOptions)
+import           OpenTelemetry.Trace.Sampler                  (Sampler(CustomSampler))
 
 import           OpenTelemetry.Instrumentation.Bolty          (BoltyInstrumentationOptions(..),
                                                                defaultBoltyInstrumentationOptions,
                                                                instErrorLogger,
+                                                               instNotificationLogger,
                                                                instPoolEventLogger,
                                                                instQueryLogger,
+                                                               instrumentConfig,
+                                                               instrumentPoolConfig,
+                                                               instrumentRoutingPoolConfig,
                                                                newBoltyInstrumentation,
                                                                newBoltyInstrumentationWith,
                                                                withQuerySpan)
 import qualified OpenTelemetry.Instrumentation.Bolty.Internal as Internal
 
 import           Test.Otel.IntegrationSpec                    (integrationSpec)
+import           Test.Otel.InternalSpec                       (internalSpec)
 import           Test.Otel.Recorder                           (RecordedCounter(..),
                                                                RecordedHist(..),
                                                                RecordedInstrument(..),
@@ -77,13 +80,6 @@ newtype CustomAppError = CustomAppError Text
 instance Exception CustomAppError
 
 
-type CustomAsyncCancel :: Type
-newtype CustomAsyncCancel = CustomAsyncCancel Text
-  deriving stock (Show)
-
-instance Exception CustomAsyncCancel
-
-
 type IgnoredAppError :: Type
 data IgnoredAppError = IgnoredAppError
   deriving stock (Show)
@@ -100,10 +96,7 @@ instance Exception RecordedAppError
 
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
-  normalizeSpec
-  leadingClauseSpec
-  classifyErrorTypeSpec
-  fingerprintAndBucketsSpec
+  internalSpec
   instrumentRegistrationSpec
   callbacksSpec
   withQuerySpanSpec
@@ -111,243 +104,18 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
 
 
 -- ---------------------------------------------------------------------------
--- 1. normalize
--- ---------------------------------------------------------------------------
-
-normalizeSpec :: TopSpec
-normalizeSpec = describe "normalize" $ do
-  it "redacts single-quoted and double-quoted string literals with escapes, multiline, unclosed quotes, and regex =~" $ do
-    Internal.normalize "MATCH (n {name: 'alice'}) RETURN n"
-      `shouldBe` "MATCH (n {name: ?}) RETURN n"
-    Internal.normalize "MATCH (n {name: \"alice\"}) RETURN n"
-      `shouldBe` "MATCH (n {name: ?}) RETURN n"
-    Internal.normalize "RETURN 'hello\\'world', \"a\\\\b\\\"c\""
-      `shouldBe` "RETURN ?, ?"
-    Internal.normalize "RETURN 'line1\nsecret line2'"
-      `shouldBe` "RETURN ?"
-    Internal.normalize "MATCH (n) WHERE n.email =~ '.*@secret.com' RETURN n"
-      `shouldBe` "MATCH (n) WHERE n.email =~ ? RETURN n"
-    Internal.normalize "MATCH (n) WHERE n.x = 'unclosed secret"
-      `shouldBe` "MATCH (n) WHERE n.x = ?"
-    Internal.normalize "MATCH (n) WHERE n.x = \"unclosed secret"
-      `shouldBe` "MATCH (n) WHERE n.x = ?"
-
-  it "redacts integers, decimals, scientific notation, leading-dot floats, hex, octal, and underscores" $ do
-    Internal.normalize "MATCH (n {age: 25, ratio: 3.14}) RETURN n"
-      `shouldBe` "MATCH (n {age: ?, ratio: ?}) RETURN n"
-    Internal.normalize "RETURN 1.5e-3, 2E+10, 1e6, .5, 0xDEADBEEF, 0Xff, 0o755, 1_000_000, 0xFF_FF"
-      `shouldBe` "RETURN ?, ?, ?, ?, ?, ?, ?, ?, ?"
-
-  it "redacts unary-signed numeric literals after operators, delimiters, keywords, and .. slices" $ do
-    Internal.normalize "MATCH (n {lat: -37.8, lng: +144.9}) RETURN n"
-      `shouldBe` "MATCH (n {lat: ?, lng: ?}) RETURN n"
-    Internal.normalize "MATCH (n) WHERE n.x = -5 AND n.y < -.5 RETURN [-1, -0xFF, -0o77, -1.5e-3]"
-      `shouldBe` "MATCH (n) WHERE n.x = ? AND n.y < ? RETURN [?, ?, ?, ?]"
-    Internal.normalize "RETURN -5"
-      `shouldBe` "RETURN ?"
-    Internal.normalize "WITH -1 AS x MATCH (n) WHERE n.a AND -2 < n.b RETURN CASE WHEN n.a THEN -1 ELSE -2 END, list[..-1], list[1..-1]"
-      `shouldBe` "WITH ? AS x MATCH (n) WHERE n.a AND ? < n.b RETURN CASE WHEN n.a THEN ? ELSE ? END, list[..?], list[?..?]"
-    Internal.fingerprint "MATCH (n {lat: -37.8}) RETURN n"
-      `shouldBe` Internal.fingerprint "MATCH (n {lat: 37.8}) RETURN n"
-    Internal.fingerprint "RETURN -5"
-      `shouldBe` Internal.fingerprint "RETURN 5"
-
-  it "preserves binary arithmetic operators without eating + or - (including keyword-named properties) and stays idempotent" $ do
-    Internal.normalize "RETURN 1+x, 10-5, 10 - 5, 10 - -5, (x)-5, a-5, 1-n.y, a+1, n.in -1, n.case -2, n.return - 3"
-      `shouldBe` "RETURN ?+x, ?-?, ? - ?, ? - ?, (x)-?, a-?, ?-n.y, a+?, n.in -?, n.case -?, n.return - ?"
-    let expr = "RETURN 1+x, 10-5, 10 - -5, (x)-5, a-5, n.in -1"
-    Internal.normalize (Internal.normalize expr) `shouldBe` Internal.normalize expr
-
-  it "preserves Cypher path range operators (*1..5, *..5, *1..)" $ do
-    Internal.normalize "MATCH (a)-[*1..5]->(b) RETURN a"
-      `shouldBe` "MATCH (a)-[*?..?]->(b) RETURN a"
-    Internal.normalize "MATCH (a)-[*..5]->(b) RETURN a"
-      `shouldBe` "MATCH (a)-[*..?]->(b) RETURN a"
-    Internal.normalize "MATCH (a)-[*1..]->(b) RETURN a"
-      `shouldBe` "MATCH (a)-[*?..]->(b) RETURN a"
-
-  it "strips // line comments and /* ... */ block comments without leaking comment text or breaking quoting" $ do
-    Internal.normalize "// don't leak secret\nMATCH (n) RETURN n"
-      `shouldBe` "MATCH (n) RETURN n"
-    Internal.normalize "MATCH (n) // trailing secret"
-      `shouldBe` "MATCH (n)"
-    Internal.normalize "MATCH /* secret 'quoted' 123 */ (n) RETURN n"
-      `shouldBe` "MATCH (n) RETURN n"
-    Internal.normalize "MATCH (n) /* unclosed secret"
-      `shouldBe` "MATCH (n)"
-    Internal.normalize "/* only comment */"
-      `shouldBe` ""
-
-  it "preserves backtick-quoted identifiers (including doubled backticks, internal spaces, and unclosed backticks), $params, and identifier digits" $ do
-    Internal.normalize "MATCH (n:`My   'label' 123`) WHERE n.`a``b` = $userId RETURN n1.x42, a0x10"
-      `shouldBe` "MATCH (n:`My   'label' 123`) WHERE n.`a``b` = $userId RETURN n1.x42, a0x10"
-    Internal.normalize "MATCH (n:`unclosed"
-      `shouldBe` "MATCH (n:`unclosed"
-
-  it "collapses whitespace runs, trims edges, is idempotent, and distinguishes structure" $ do
-    Internal.normalize "   MATCH    (n)\n\tRETURN\n  n   "
-      `shouldBe` "MATCH (n) RETURN n"
-    let q = "MATCH /* c */ (n:User {age: -25, code: 'secret'}) RETURN n"
-    Internal.normalize (Internal.normalize q) `shouldBe` Internal.normalize q
-    Internal.normalize "MATCH (n {age: 25}) RETURN n"
-      `shouldBe` Internal.normalize "MATCH (n {age: 42}) RETURN n"
-    (Internal.normalize "MATCH (n) RETURN n" /= Internal.normalize "MATCH (n) RETURN n.name")
-      `shouldBe` True
-
-
--- ---------------------------------------------------------------------------
--- 2. leadingClause
--- ---------------------------------------------------------------------------
-
-leadingClauseSpec :: TopSpec
-leadingClauseSpec = describe "leadingClause" $ do
-  it "extracts and uppercases known Cypher clauses and Bolt transaction commands" $ do
-    Internal.leadingClause "MATCH (n:User) RETURN n" `shouldBe` "MATCH"
-    Internal.leadingClause "match (n) return n" `shouldBe` "MATCH"
-    Internal.leadingClause "   CREATE (n)" `shouldBe` "CREATE"
-    Internal.leadingClause "\n\nMERGE (n)" `shouldBe` "MERGE"
-    Internal.leadingClause "DETACH DELETE n" `shouldBe` "DETACH"
-    Internal.leadingClause "OPTIONAL MATCH (n) RETURN n" `shouldBe` "OPTIONAL"
-    Internal.leadingClause "EXPLAIN MATCH (n) RETURN n" `shouldBe` "EXPLAIN"
-    Internal.leadingClause "PROFILE MATCH (n) RETURN n" `shouldBe` "PROFILE"
-    Internal.leadingClause "BEGIN" `shouldBe` "BEGIN"
-    Internal.leadingClause "COMMIT" `shouldBe` "COMMIT"
-    Internal.leadingClause "ROLLBACK" `shouldBe` "ROLLBACK"
-
-  it "skips leading line and block comments before extracting the clause" $ do
-    Internal.leadingClause "// hello\nMATCH (n) RETURN n" `shouldBe` "MATCH"
-    Internal.leadingClause "/* block */ // line\n  CREATE (n)" `shouldBe` "CREATE"
-    Internal.leadingClause "/* unclosed comment" `shouldBe` "unknown"
-
-  it "maps empty, numeric, giant, and non-allowlisted leading tokens to unknown (cardinality guard)" $ do
-    Internal.leadingClause "" `shouldBe` "unknown"
-    Internal.leadingClause "   \n\t  " `shouldBe` "unknown"
-    Internal.leadingClause "42 RETURN" `shouldBe` "unknown"
-    Internal.leadingClause "RETURN1" `shouldBe` "unknown"
-    Internal.leadingClause "SECRET_USER_INPUT" `shouldBe` "unknown"
-    Internal.leadingClause "MATCHING (n)" `shouldBe` "unknown"
-    Internal.leadingClause (T.replicate 100000 "A") `shouldBe` "unknown"
-
-
--- ---------------------------------------------------------------------------
--- 3. classifyErrorType
--- ---------------------------------------------------------------------------
-
-classifyErrorTypeSpec :: TopSpec
-classifyErrorTypeSpec = describe "classifyErrorType" $ do
-  it "classifies all 11 Bolty.Error constructors without leaking payloads" $ do
-    Internal.classifyErrorType (toException (Bolty.TimeOut "secret-host")) `shouldBe` "TimeOut"
-    Internal.classifyErrorType (toException Bolty.AuthentificationFailed) `shouldBe` "AuthentificationFailed"
-    Internal.classifyErrorType (toException (Bolty.UnsupportedServerVersion 4)) `shouldBe` "UnsupportedServerVersion"
-    Internal.classifyErrorType (toException Bolty.ResetFailed) `shouldBe` "ResetFailed"
-    Internal.classifyErrorType (toException (Bolty.CannotReadResponse "raw bytes")) `shouldBe` "CannotReadResponse"
-    Internal.classifyErrorType (toException Bolty.ResponseErrorRecords) `shouldBe` "ResponseErrorRecords"
-    Internal.classifyErrorType (toException (Bolty.WrongMessageFormat "secret")) `shouldBe` "WrongMessageFormat"
-    Internal.classifyErrorType (toException Bolty.ResponseErrorIgnored) `shouldBe` "ResponseErrorIgnored"
-    Internal.classifyErrorType
-      (toException (Bolty.ResponseErrorFailure "Neo.ClientError.Statement.SyntaxError" "secret token 12345"))
-      `shouldBe` "Neo.ClientError.Statement.SyntaxError"
-    Internal.classifyErrorType
-      (toException (Bolty.ResponseErrorFailure "" "secret message"))
-      `shouldBe` "ResponseErrorFailure"
-    Internal.classifyErrorType (toException (Bolty.InvalidState BoltyCT.Ready "detail")) `shouldBe` "InvalidState"
-    Internal.classifyErrorType (toException (Bolty.RoutingTableError "secret router")) `shouldBe` "RoutingTableError"
-
-  it "rejects malformed ResponseErrorFailure codes containing spaces or arbitrary user text" $ do
-    Internal.classifyErrorType (toException (Bolty.ResponseErrorFailure "   " "msg"))
-      `shouldBe` "ResponseErrorFailure"
-    Internal.classifyErrorType (toException (Bolty.ResponseErrorFailure "Custom error for alice@example.com" "msg"))
-      `shouldBe` "ResponseErrorFailure"
-
-  it "classifies all 4 Bolty.DecodeError constructors" $ do
-    Internal.classifyErrorType (toException (Bolty.TypeMismatch "Int" "Text")) `shouldBe` "DecodeError.TypeMismatch"
-    Internal.classifyErrorType (toException (Bolty.MissingField "secret_col")) `shouldBe` "DecodeError.MissingField"
-    Internal.classifyErrorType (toException (Bolty.IndexOutOfBounds 5 2)) `shouldBe` "DecodeError.IndexOutOfBounds"
-    Internal.classifyErrorType (toException Bolty.EmptyResultSet) `shouldBe` "DecodeError.EmptyResultSet"
-
-  it "unwraps PreBeginUnavailable and SomeAsyncException cleanly" $ do
-    Internal.classifyErrorType (toException (PreBeginUnavailable (toException (Bolty.TimeOut "read"))))
-      `shouldBe` "TimeOut"
-    Internal.classifyErrorType
-      (toException (PreBeginUnavailable (toException (mkIOError doesNotExistErrorType "connect" Nothing (Just "/secret")))))
-      `shouldBe` "does not exist"
-    Internal.classifyErrorType (toException ThreadKilled) `shouldBe` "ThreadKilled"
-    Internal.classifyErrorType (toException UserInterrupt) `shouldBe` "UserInterrupt"
-    Internal.classifyErrorType (toException StackOverflow) `shouldBe` "StackOverflow"
-    Internal.classifyErrorType (toException HeapOverflow) `shouldBe` "HeapOverflow"
-    let customAsync = Internal.classifyErrorType
-          (toException (SomeAsyncException (CustomAsyncCancel "secret-user")))
-    customAsync `shouldBe` "CustomAsyncCancel"
-    T.isInfixOf "secret" customAsync `shouldBe` False
-
-  it "classifies IOExceptions by IOErrorType without leaking paths" $ do
-    Internal.classifyErrorType (toException (userError "secret")) `shouldBe` "user error"
-    Internal.classifyErrorType
-      (toException (mkIOError doesNotExistErrorType "openFile" Nothing (Just "/secret/path.txt")))
-      `shouldBe` "does not exist"
-
-  it "classifies arbitrary exceptions by TypeRep without leaking payload text" $ do
-    let ecTyp = Internal.classifyErrorType (toException (ErrorCall "alice@example.com secret token"))
-    ecTyp `shouldBe` "ErrorCall"
-    T.isInfixOf "alice" ecTyp `shouldBe` False
-    T.isInfixOf "secret" ecTyp `shouldBe` False
-
-    let customTyp = Internal.classifyErrorType (toException (CustomAppError "super-secret-password"))
-    customTyp `shouldBe` "CustomAppError"
-    T.isInfixOf "super-secret" customTyp `shouldBe` False
-
-  it "caps overlong Neo4j codes at 80 characters" $ do
-    let longCode = T.replicate 120 "A"
-        typ = Internal.classifyErrorType (toException (Bolty.ResponseErrorFailure longCode "msg"))
-    T.length typ `shouldBe` 80
-
-
--- ---------------------------------------------------------------------------
--- 4. fingerprint & buckets
--- ---------------------------------------------------------------------------
-
-fingerprintAndBucketsSpec :: TopSpec
-fingerprintAndBucketsSpec = describe "fingerprint and bucket layouts" $ do
-  it "produces a 12-char lowercase hex SHA-256 fingerprint invariant to literals, whitespace, and comments" $ do
-    let q  = "MATCH (n:User {age: 25}) RETURN n"
-        fp = Internal.fingerprint q
-    T.length fp `shouldBe` 12
-    T.all (\c -> isHexDigit c && not (isUpper c)) fp `shouldBe` True
-    fp `shouldBe` "0596555679e2"
-    Internal.fingerprintNormalized (Internal.normalize q) `shouldBe` fp
-    Internal.fingerprint "/* comment */ MATCH   (n:User {age: -99})\n  RETURN n" `shouldBe` fp
-    (Internal.fingerprint "MATCH (n) RETURN n" /= Internal.fingerprint "MATCH (n) RETURN n.name")
-      `shouldBe` True
-    Internal.fingerprint "" `shouldBe` "e3b0c44298fc"
-    Internal.fingerprintNormalized "" `shouldBe` "e3b0c44298fc"
-
-  it "latency buckets have 12 strictly increasing boundaries starting below 1ms" $ do
-    length Internal.defaultLatencyBucketsMs `shouldBe` 12
-    all (uncurry (<)) (pairs Internal.defaultLatencyBucketsMs) `shouldBe` True
-    case Internal.defaultLatencyBucketsMs of
-      (b0 : _) -> (b0 < 1) `shouldBe` True
-      []       -> expectationFailure "defaultLatencyBucketsMs must be non-empty"
-
-  it "row buckets are strictly increasing starting at 0" $ do
-    all (uncurry (<)) (pairs Internal.defaultRowBuckets) `shouldBe` True
-    case Internal.defaultRowBuckets of
-      (b0 : _) -> b0 `shouldBe` 0
-      []       -> expectationFailure "defaultRowBuckets must be non-empty"
-
-
--- ---------------------------------------------------------------------------
--- 5. Instrument registration & OTel spec validation
+-- 1. Instrument registration & OTel spec validation
 -- ---------------------------------------------------------------------------
 
 instrumentRegistrationSpec :: TopSpec
 instrumentRegistrationSpec = describe "instrument registration" $ do
-  it "registers all 9 instruments with valid OTel names, units (<= 63 chars), descriptions, scope, and bucket advisories" $ liftIO $ do
+  it "registers all 10 instruments with valid OTel names, units (<= 63 chars), descriptions, scope, and bucket advisories" $ liftIO $ do
     (tp, _sr) <- newSpanRecorder
     (mp, mr)  <- newMetricRecorder
     _ <- newBoltyInstrumentation tp mp
 
     insts <- readInstruments mr
-    length insts `shouldBe` 9
+    length insts `shouldBe` 10
 
     forM_ insts $ \ri -> do
       validateInstrumentName (riName ri) `shouldBe` Nothing
@@ -365,6 +133,7 @@ instrumentRegistrationSpec = describe "instrument registration" $ do
       , (KindHistogram,    "db.client.response.server_last",    Just "ms")
       , (KindHistogram,    "db.client.response.returned_rows",  Just "{row}")
       , (KindCounter,      "db.client.operation.errors",        Just "{error}")
+      , (KindCounter,      "db.client.notifications",           Just "{notification}")
       , (KindCounter,      "db.client.connection.events",       Just "{event}")
       , (KindAsyncGauge,   "db.client.connection.count",        Just "{connection}")
       , (KindAsyncCounter, "db.client.connection.acquisitions", Just "{acquisition}")
@@ -450,23 +219,32 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
         T.isInfixOf "alice@example.com" renderedAttrs `shouldBe` False
       _ -> expectationFailure "Expected exactly 2 spans"
 
-  it "caps oversized db.statement at 4096 chars (preserving exact full fingerprint), caps param_keys, and clamps extreme durations" $ liftIO $ do
-    (inst, sr, _mr) <- mkRecordedInst defaultBoltyInstrumentationOptions
+  it "caps oversized db.statement at 4096 chars (preserving exact full fingerprint), caps param_keys, clamps extreme durations, and never poisons histograms with NaN/Inf/negatives" $ liftIO $ do
+    (inst, sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions
     let bigCypher = "MATCH (n) WHERE n.x = '" <> T.replicate 50 "'a' AND n.y = " <> T.replicate 6000 "a"
         bigParams = H.fromList
           [ (T.pack ("k" <> show i) <> T.replicate 140 "z", PsInteger 1)
           | i <- [1 .. 80 :: Int]
           ]
-        qlBig = Bolty.QueryLog bigCypher bigParams 1 0 0 (0 / 0) -- NaN duration
+        qlBig = Bolty.QueryLog bigCypher bigParams (-3) (-2) (-1) (0 / 0) -- NaN duration + negative server timings
     instQueryLogger inst qlBig (dummyMetaWithDb "")
     instQueryLogger inst (Bolty.QueryLog "RETURN 1" H.empty 0 0 0 (-5.0)) (dummyMetaWithDb "")
     instQueryLogger inst (Bolty.QueryLog "RETURN 1" H.empty 0 0 0 (1 / 0)) (dummyMetaWithDb "")
     instQueryLogger inst (Bolty.QueryLog "RETURN 1" H.empty 0 0 0 1e20) (dummyMetaWithDb "")
+    instErrorLogger inst (Bolty.QueryErrorLog "RETURN 1" H.empty (0 / 0) (toException (Bolty.TimeOut "x")))
+    instErrorLogger inst (Bolty.QueryErrorLog "RETURN 1" H.empty (-2.0) (toException (Bolty.TimeOut "x")))
+
+    hists <- readHistograms mr
+    all (\h -> not (isNaN (rhValue h)) && not (isInfinite (rhValue h)) && rhValue h >= 0) hists `shouldBe` True
+    -- NaN and +Inf durations were dropped; negative durations clamped to 0.0
+    let durVals = [rhValue h | h <- hists, rhName h == "db.client.operation.duration"]
+    durVals `shouldBe` [0.0, 1e20, 0.0]
 
     ended <- drainEndedSpans sr
     case ended of
-      [sBig, sNeg, sInf, sHuge] -> do
+      [sBig, sNeg, sInf, sHuge, _, _] -> do
         lookupAttribute (rsAttributes sBig) "db.namespace" `shouldBe` Nothing
+        lookupAttribute (rsAttributes sBig) "db.neo4j.rows" `shouldBe` Just (toAttribute (0 :: Int64))
         lookupAttribute (rsAttributes sBig) "db.query.fingerprint"
           `shouldBe` Just (toAttribute (Internal.fingerprint bigCypher))
         lookupAttribute (rsAttributes sBig) "db.statement"
@@ -479,7 +257,7 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
         rsEndNs sNeg  `shouldBe` Just (rsStartNs sNeg)
         rsEndNs sInf  `shouldBe` Just (rsStartNs sInf)
         rsStartNs sHuge `shouldBe` 0
-      _ -> expectationFailure "Expected 4 spans"
+      _ -> expectationFailure "Expected 6 spans"
 
   it "instErrorLogger records duration + error counter and emits a backdated Error Client span without leaking error messages or param values" $ liftIO $ do
     (inst, sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions
@@ -530,6 +308,89 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
     drainStartedSpans sr >>= (`shouldBe` [])
     drainEndedSpans sr   >>= (`shouldBe` [])
 
+  it "instNotificationLogger increments db.client.notifications with bounded severity/code and never leaks title or description" $ liftIO $ do
+    (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions
+    let nWarn = Bolty.Notification
+          { Bolty.nCode        = "Neo.ClientNotification.Statement.CartesianProduct"
+          , Bolty.nTitle       = "secret title"
+          , Bolty.nDescription = "secret description with alice@example.com"
+          , Bolty.nSeverity    = Bolty.SevWarning
+          , Bolty.nCategory    = "PERFORMANCE"
+          , Bolty.nPosition    = Just (Bolty.Position 0 1 1)
+          }
+        nBad = nWarn
+          { Bolty.nCode     = "bad code with spaces"
+          , Bolty.nSeverity = Bolty.SevUnknown "secret-severity"
+          }
+    instNotificationLogger inst nWarn
+    instNotificationLogger inst nBad
+
+    ctrs <- readCounters mr
+    map (\c -> (rcName c, rcDelta c)) ctrs `shouldBe`
+      [ ("db.client.notifications", 1)
+      , ("db.client.notifications", 1)
+      ]
+    case ctrs of
+      [c1, c2] -> do
+        lookupAttribute (rcAttrs c1) "db.system" `shouldBe` Just (toAttribute ("neo4j" :: Text))
+        lookupAttribute (rcAttrs c1) "severity"  `shouldBe` Just (toAttribute ("warning" :: Text))
+        lookupAttribute (rcAttrs c1) "code"      `shouldBe` Just (toAttribute ("Neo.ClientNotification.Statement.CartesianProduct" :: Text))
+        lookupAttribute (rcAttrs c2) "severity"  `shouldBe` Just (toAttribute ("unknown" :: Text))
+        lookupAttribute (rcAttrs c2) "code"      `shouldBe` Just (toAttribute ("unknown" :: Text))
+      _ -> expectationFailure "Expected 2 notification counter increments"
+    let rendered = T.pack (show (map (getAttributeMap . rcAttrs) ctrs))
+    T.isInfixOf "secret" rendered `shouldBe` False
+    T.isInfixOf "alice" rendered  `shouldBe` False
+
+  it "instrumentConfig, instrumentPoolConfig, and instrumentRoutingPoolConfig wire all hooks and compose with pre-existing callbacks" $ liftIO $ do
+    (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+    seenRef <- newIORef ([] :: [Text])
+    let baseCfg = (def :: Bolty.Config)
+          { Bolty.queryLogger         = Just (\_ _ -> modifyIORef' seenRef ("user-q" :))
+          , Bolty.queryErrorLogger    = Just (\_ -> modifyIORef' seenRef ("user-err" :))
+          , Bolty.notificationHandler = Just (\_ -> modifyIORef' seenRef ("user-notif" :))
+          }
+        basePool = Bolty.defaultPoolConfig
+          { Bolty.poolEventLogger = Just (\_ -> modifyIORef' seenRef ("user-pool" :))
+          }
+        baseRouting = Bolty.defaultRoutingPoolConfig
+          { Bolty.poolConfig = basePool
+          }
+        cfg  = instrumentConfig inst baseCfg
+        pc   = instrumentPoolConfig inst basePool
+        rpc  = instrumentRoutingPoolConfig inst baseRouting
+        notif = Bolty.Notification "01N52" "t" "d" Bolty.SevInformation "HINT" Nothing
+
+    maybe (expectationFailure "missing queryLogger") (\f -> f (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta) cfg.queryLogger
+    maybe (expectationFailure "missing queryErrorLogger") (\f -> f (Bolty.QueryErrorLog "RETURN 1" H.empty 1.0 (toException (Bolty.TimeOut "x")))) cfg.queryErrorLogger
+    maybe (expectationFailure "missing notificationHandler") (\f -> f notif) cfg.notificationHandler
+    maybe (expectationFailure "missing poolEventLogger") (\f -> f Bolty.PoolValidationFailed) pc.poolEventLogger
+    maybe (expectationFailure "missing routing poolEventLogger") (\f -> f Bolty.PoolLifetimeRecycle) rpc.poolConfig.poolEventLogger
+
+    readIORef seenRef >>= (`shouldBe` ["user-pool", "user-pool", "user-notif", "user-err", "user-q"])
+    readHistograms mr >>= (\hs -> length hs `shouldBe` 5)
+    ctrs <- readCounters mr
+    map rcName ctrs `shouldBe`
+      [ "db.client.operation.errors"
+      , "db.client.notifications"
+      , "db.client.connection.events"
+      , "db.client.connection.events"
+      ]
+
+    -- instrumentRoutingPoolConfig also works starting from poolEventLogger = Nothing
+    let rpcFresh = instrumentRoutingPoolConfig inst Bolty.defaultRoutingPoolConfig
+    maybe (expectationFailure "missing fresh routing poolEventLogger") (\f -> f Bolty.PoolRetriesExhausted) rpcFresh.poolConfig.poolEventLogger
+    readCounters mr >>= (\cs -> length cs `shouldBe` 5)
+
+    -- Pre-existing user callbacks still run even when the OTel MeterProvider throws synchronously
+    (tpBreak, _srBreak) <- newSpanRecorder
+    instBroken <- newBoltyInstrumentation tpBreak (mkThrowingMeterProvider (toException (userError "broken provider")))
+    writeIORef seenRef []
+    let cfgBroken = instrumentConfig instBroken baseCfg
+    maybe (expectationFailure "missing queryLogger") (\f -> f (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta) cfgBroken.queryLogger
+    maybe (expectationFailure "missing notificationHandler") (\f -> f notif) cfgBroken.notificationHandler
+    readIORef seenRef >>= (`shouldBe` ["user-notif", "user-q"])
+
   it "instPoolEventLogger increments db.client.connection.events with exact event labels and never leaks exception text" $ liftIO $ do
     (inst, _sr, mr) <- mkRecordedInst defaultBoltyInstrumentationOptions
     instPoolEventLogger inst (Bolty.PoolConnectFailed (toException (userError "bolt://user:secret@host")))
@@ -551,18 +412,10 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
 
   it "callbacks isolate metric failures from span emission, skip span prep when tracing is disabled, and propagate async exceptions" $ liftIO $ do
     (tp, sr) <- newSpanRecorder
-    let throwingMp :: SomeException -> MeterProvider
-        throwingMp exc = noopMeterProvider
-          { meterProviderGetMeter = \scope -> pure (noopMeter scope)
-              { meterCreateHistogram = \_ _ _ _ ->
-                  pure Histogram { histogramRecord = \_ _ -> throwIO exc, histogramEnabled = pure True }
-              , meterCreateCounterInt64 = \_ _ _ _ ->
-                  pure Counter { counterAdd = \_ _ -> throwIO exc, counterEnabled = pure True }
-              }
-          }
-    instSync <- newBoltyInstrumentation tp (throwingMp (toException (userError "broken exporter")))
+    instSync <- newBoltyInstrumentation tp (mkThrowingMeterProvider (toException (userError "broken exporter")))
     instQueryLogger instSync (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta
     instErrorLogger instSync (Bolty.QueryErrorLog "RETURN 1" H.empty 1.0 (toException (Bolty.TimeOut "x")))
+    instNotificationLogger instSync (Bolty.Notification "01N52" "t" "d" Bolty.SevWarning "" Nothing)
     instPoolEventLogger instSync Bolty.PoolValidationFailed
     -- Even though MeterProvider threw synchronously, spans were still recorded!
     ended <- drainEndedSpans sr
@@ -577,36 +430,50 @@ callbacksSpec = describe "callbacks (recording providers)" $ do
     readHistograms mrRec >>= (\hs -> length hs `shouldBe` 5)
     readCounters mrRec   >>= (\cs -> length cs `shouldBe` 1)
 
-    instAsync <- newBoltyInstrumentation tp (throwingMp (toException ThreadKilled))
+    instAsync <- newBoltyInstrumentation tp (mkThrowingMeterProvider (toException ThreadKilled))
     rQ <- try @AsyncException $
       instQueryLogger instAsync (Bolty.QueryLog "RETURN 1" H.empty 1 0 0 1.0) dummyMeta
     rQ `shouldBe` Left ThreadKilled
     rE <- try @AsyncException $
       instErrorLogger instAsync (Bolty.QueryErrorLog "RETURN 1" H.empty 1.0 (toException (Bolty.TimeOut "x")))
     rE `shouldBe` Left ThreadKilled
+    rN <- try @AsyncException $
+      instNotificationLogger instAsync (Bolty.Notification "01N52" "t" "d" Bolty.SevWarning "" Nothing)
+    rN `shouldBe` Left ThreadKilled
     rP <- try @AsyncException $
       instPoolEventLogger instAsync Bolty.PoolValidationFailed
     rP `shouldBe` Left ThreadKilled
 
-  it "instErrorLogger swallows synchronous ExceptionHandler errors (still recording metrics) and propagates async" $ liftIO $ do
+  it "instErrorLogger swallows synchronous/lazy ExceptionHandler errors without leaking started spans (still recording metrics) and propagates async" $ liftIO $ do
     let optsSync = emptyTracerProviderOptions
           { tracerProviderOptionsExceptionHandlers = [\ _ -> error "broken exception handler"]
+          }
+        optsLazyCls = emptyTracerProviderOptions
+          { tracerProviderOptionsExceptionHandlers = [\ _ -> Just (ExceptionResponse (error "lazy cls") H.empty)]
+          }
+        optsLazyAttr = emptyTracerProviderOptions
+          { tracerProviderOptionsExceptionHandlers = [\ _ -> Just (ExceptionResponse ErrorException (H.singleton "k" (error "lazy attr")))]
           }
         optsAsync = emptyTracerProviderOptions
           { tracerProviderOptionsExceptionHandlers = [\ _ -> throw ThreadKilled]
           }
-    (tpSync, _srSync) <- newSpanRecorderWith optsSync
-    (mpSync, mrSync)  <- newMetricRecorder
-    instSync <- newBoltyInstrumentation tpSync mpSync
-    instErrorLogger instSync (Bolty.QueryErrorLog "CREATE (n)" H.empty 2.5 (toException (Bolty.TimeOut "x")))
-    readHistograms mrSync >>= (\hs -> length hs `shouldBe` 1)
-    readCounters mrSync   >>= (\cs -> length cs `shouldBe` 1)
+    forM_ [optsSync, optsLazyCls, optsLazyAttr] $ \opts -> do
+      (tpSync, srSync) <- newSpanRecorderWith opts
+      (mpSync, mrSync) <- newMetricRecorder
+      instSync <- newBoltyInstrumentation tpSync mpSync
+      instErrorLogger instSync (Bolty.QueryErrorLog "CREATE (n)" H.empty 2.5 (toException (Bolty.TimeOut "x")))
+      readHistograms mrSync >>= (\hs -> length hs `shouldBe` 1)
+      readCounters mrSync   >>= (\cs -> length cs `shouldBe` 1)
+      drainStartedSpans srSync >>= (`shouldBe` [])
+      drainEndedSpans srSync   >>= (`shouldBe` [])
 
-    (tpAsync, _srAsync) <- newSpanRecorderWith optsAsync
+    (tpAsync, srAsync) <- newSpanRecorderWith optsAsync
     instAsync <- newBoltyInstrumentation tpAsync noopMeterProvider
     rAsync <- try @AsyncException $
       instErrorLogger instAsync (Bolty.QueryErrorLog "CREATE (n)" H.empty 1.0 (toException (Bolty.TimeOut "x")))
     rAsync `shouldBe` Left ThreadKilled
+    drainStartedSpans srAsync >>= (`shouldBe` [])
+    drainEndedSpans srAsync   >>= (`shouldBe` [])
 
   it "instErrorLogger honors TracerProvider ExceptionHandler and forwards exceptionAdditionalAttributes" $ liftIO $ do
     let opts = emptyTracerProviderOptions { tracerProviderOptionsExceptionHandlers = [testExceptionHandler] }
@@ -743,12 +610,15 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
     ended <- drainEndedSpans sr
     length ended `shouldBe` 1
 
-  it "does not lose results or mask Bolt errors when SpanProcessor.onEnd or ExceptionHandler throws synchronously (still propagates async)" $ liftIO $ do
-    let badProc exc = SpanProcessor
+  it "does not abort queries, lose results, or mask Bolt errors when Sampler, SpanProcessor.onEnd, or ExceptionHandler throws synchronously (still propagates async)" $ liftIO $ do
+    let badEndProc exc = SpanProcessor
           { spanProcessorOnStart    = \_ _ -> pure ()
           , spanProcessorOnEnd      = \_ -> throwIO exc
           , spanProcessorShutdown   = pure ShutdownSuccess
           , spanProcessorForceFlush = pure FlushSuccess
+          }
+        optsBadSampler exc = emptyTracerProviderOptions
+          { tracerProviderOptionsSampler = CustomSampler "boom" (\_ _ _ _ _ -> throwIO exc)
           }
         optsSyncHandler = emptyTracerProviderOptions
           { tracerProviderOptionsExceptionHandlers = [\ _ -> error "broken exception handler"]
@@ -756,7 +626,31 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
         optsAsyncHandler = emptyTracerProviderOptions
           { tracerProviderOptionsExceptionHandlers = [\ _ -> throw ThreadKilled]
           }
-    tpSync <- createTracerProvider [badProc (toException (userError "exporter dead"))] optsSyncHandler
+    -- Throwing Sampler during acquire still executes action cleanly and preserves Bolt errors
+    (tpBadStart, _srBadStart) <- newSpanRecorderWith (optsBadSampler (toException (userError "sampler boom")))
+    instBadStart <- newBoltyInstrumentationWith
+      defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+      tpBadStart noopMeterProvider
+    resStart <- withQuerySpan instBadStart "RETURN 1" (pure (123 :: Int))
+    resStart `shouldBe` 123
+    expectNoAmbientSpan "after throwing sampler success" =<< Ctx.getContext
+
+    caughtStart <- try @Bolty.Error @() $
+      withQuerySpan instBadStart "RETURN 1" (throwIO (Bolty.TimeOut "real-timeout"))
+    caughtStart `shouldBe` Left (Bolty.TimeOut "real-timeout")
+    expectNoAmbientSpan "after throwing sampler error" =<< Ctx.getContext
+
+    -- Async exception inside Sampler during acquire still propagates
+    (tpAsyncStart, _srAsyncStart) <- newSpanRecorderWith (optsBadSampler (toException ThreadKilled))
+    instAsyncStart <- newBoltyInstrumentationWith
+      defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
+      tpAsyncStart noopMeterProvider
+    rAsyncStart <- try @AsyncException @() $
+      withQuerySpan instAsyncStart "RETURN 1" (pure ())
+    rAsyncStart `shouldBe` Left ThreadKilled
+    expectNoAmbientSpan "after async sampler" =<< Ctx.getContext
+
+    tpSync <- createTracerProvider [badEndProc (toException (userError "exporter dead"))] optsSyncHandler
     instSync <- newBoltyInstrumentationWith
       defaultBoltyInstrumentationOptions { bioEmitCallbackSpans = False }
       tpSync noopMeterProvider
@@ -784,10 +678,36 @@ withQuerySpanSpec = describe "withQuerySpan" $ do
     rAsync `shouldBe` Left ThreadKilled
     expectNoAmbientSpan "after async handler" =<< Ctx.getContext
 
+  it "fast-path skips span creation and ambient context mutation when tracing is disabled" $ liftIO $ do
+    tpDisabled <- createTracerProvider [] emptyTracerProviderOptions
+    instDisabled <- newBoltyInstrumentation tpDisabled noopMeterProvider
+    expectNoAmbientSpan "before disabled" =<< Ctx.getContext
+    sawSpan <- newIORef False
+    res <- withQuerySpan instDisabled "MATCH (n) RETURN n" $ do
+      ctx <- Ctx.getContext
+      case OTelCtx.lookupSpan ctx of
+        Just _  -> writeIORef sawSpan True
+        Nothing -> pure ()
+      pure (7 :: Int)
+    res `shouldBe` 7
+    readIORef sawSpan >>= (`shouldBe` False)
+    expectNoAmbientSpan "after disabled" =<< Ctx.getContext
+
 
 -- ---------------------------------------------------------------------------
 -- Helpers
 -- ---------------------------------------------------------------------------
+
+mkThrowingMeterProvider :: SomeException -> MeterProvider
+mkThrowingMeterProvider exc = noopMeterProvider
+  { meterProviderGetMeter = \scope -> pure (noopMeter scope)
+      { meterCreateHistogram = \_ _ _ _ ->
+          pure Histogram { histogramRecord = \_ _ -> throwIO exc, histogramEnabled = pure True }
+      , meterCreateCounterInt64 = \_ _ _ _ ->
+          pure Counter { counterAdd = \_ _ -> throwIO exc, counterEnabled = pure True }
+      }
+  }
+
 
 testExceptionHandler :: ExceptionHandler
 testExceptionHandler exc
@@ -813,10 +733,6 @@ dummyMetaWithDb dbName =
 
 dummyMeta :: Bolty.QueryMeta
 dummyMeta = dummyMetaWithDb "neo4j"
-
-
-pairs :: [a] -> [(a, a)]
-pairs xs = zip xs (drop 1 xs)
 
 
 expectNoAmbientSpan :: String -> OTelCtx.Context -> IO ()

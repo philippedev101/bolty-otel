@@ -18,7 +18,7 @@ import           Control.Monad              (void)
 import           Data.Bits                  (shiftR, (.&.))
 import qualified Data.ByteString            as BS
 import           Data.Default               (def)
-import qualified Data.HashMap.Lazy          as H
+import qualified Data.HashMap.Strict        as HM
 import           Data.IORef                 (atomicModifyIORef', newIORef, readIORef)
 import           Data.Int                   (Int64)
 import           Data.Kind                  (Type)
@@ -29,7 +29,7 @@ import qualified Network.Socket             as NS
 import qualified Network.Socket.ByteString  as NSB
 import qualified Validation                 as Val
 
-import           Data.PackStream            (pack, unpack')
+import           Data.PackStream            (pack', structFromDict, structure1, unpack')
 import           Data.PackStream.Ps         (Ps(..))
 import qualified Database.Bolty             as Bolty
 
@@ -39,17 +39,17 @@ type MockMsg :: Type
 newtype MockMsg = MockMsg Ps
 
 
-mkSuccess :: H.HashMap Text Ps -> MockMsg
-mkSuccess fields = MockMsg (PsStructure 0x70 (V.singleton (PsDictionary fields)))
+mkSuccess :: HM.HashMap Text Ps -> MockMsg
+mkSuccess fields = MockMsg (structFromDict 0x70 fields)
 
 
 mkRecord :: [Ps] -> MockMsg
-mkRecord vals = MockMsg (PsStructure 0x71 (V.singleton (PsList (V.fromList vals))))
+mkRecord vals = MockMsg (structure1 0x71 (PsList (V.fromList vals)))
 
 
 mkFailure :: Text -> Text -> MockMsg
 mkFailure code msg =
-  MockMsg $ PsStructure 0x7F $ V.singleton $ PsDictionary $ H.fromList
+  MockMsg $ structFromDict 0x7F $ HM.fromList
     [ ("code", PsString code)
     , ("message", PsString msg)
     ]
@@ -59,8 +59,8 @@ mkFailure code msg =
 -- given @host:port@ address.
 mkRouteSuccess :: Int64 -> Text -> Text -> MockMsg
 mkRouteSuccess ttlSecs dbName addr =
-  mkSuccess $ H.singleton "rt" $ PsDictionary $ H.fromList
-    [ ("ttl", PsInteger (fromIntegral ttlSecs))
+  mkSuccess $ HM.singleton "rt" $ PsDictionary $ HM.fromList
+    [ ("ttl", PsInteger ttlSecs)
     , ("db", PsString dbName)
     , ("servers", PsList $ V.fromList
         [ roleEntry "ROUTE"
@@ -69,7 +69,7 @@ mkRouteSuccess ttlSecs dbName addr =
         ])
     ]
   where
-    roleEntry role = PsDictionary $ H.fromList
+    roleEntry role = PsDictionary $ HM.fromList
       [ ("role", PsString role)
       , ("addresses", PsList (V.singleton (PsString addr)))
       ]
@@ -173,7 +173,7 @@ recvBoltMsg sock = go []
 
 sendBoltMsg :: NS.Socket -> MockMsg -> IO ()
 sendBoltMsg sock (MockMsg ps) =
-  let payload = BS.toStrict (pack ps)
+  let payload = pack' ps
       len     = BS.length payload
       hi      = fromIntegral ((len `shiftR` 8) .&. 0xFF) :: Word8
       lo      = fromIntegral (len .&. 0xFF) :: Word8

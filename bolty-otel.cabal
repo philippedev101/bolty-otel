@@ -10,9 +10,12 @@ synopsis:       OpenTelemetry instrumentation for the bolty Neo4j driver
 description:    OpenTelemetry instrumentation companion for the bolty Neo4j Bolt
                 driver. Provides:
                 .
-                * A @BoltyInstrumentation@ handle that records OTLP-shaped histograms,
-                  counters, and observable pool instruments through callbacks installed
-                  on bolty's @Config@ and @PoolConfig@.
+                * A @BoltyInstrumentation@ handle that records 10 OTLP-shaped
+                  histograms, counters (errors, notifications, pool events), and
+                  observable pool instruments through callbacks installed on bolty's
+                  @Config@, @PoolConfig@, and @RoutingPoolConfig@ (directly or via
+                  composing @instrumentConfig@ / @instrumentPoolConfig@ /
+                  @instrumentRoutingPoolConfig@ helpers).
                 .
                 * Per-query @Client@ span tracing nested under the ambient trace
                   context and backdated by bolty's measured round-trip time for accurate
@@ -72,10 +75,11 @@ library
   build-depends:
       base >=4.18 && <4.22
     , base16-bytestring ==1.0.*
-    , bolty >=0.4.0.0 && <0.5
+    , bolty >=0.5.0.0 && <0.6
     , cryptohash-sha256 ==0.11.*
     , exceptions ==0.10.*
     , hs-opentelemetry-api ==1.0.*
+    , packstream-bolt >=0.2.0.0 && <0.3
     , text >=2.0 && <2.2
     , unordered-containers >=0.2.10 && <0.3
   default-language: GHC2021
@@ -87,6 +91,7 @@ test-suite bolty-otel-test
   main-is: Main.hs
   other-modules:
       Test.Otel.IntegrationSpec
+      Test.Otel.InternalSpec
       Test.Otel.MockBolt
       Test.Otel.Recorder
       Paths_bolty_otel
@@ -101,14 +106,14 @@ test-suite bolty-otel-test
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction
   build-depends:
       base >=4.18 && <4.22
-    , bolty >=0.4.0.0 && <0.5
+    , bolty >=0.5.0.0 && <0.6
     , bolty-otel
     , bytestring >=0.11 && <0.13
     , data-default >=0.7 && <0.9
     , hs-opentelemetry-api ==1.0.*
     , mtl >=2.2 && <2.4
     , network >=3.1.2 && <3.3
-    , packstream-bolt >=0.1.1.0 && <0.2
+    , packstream-bolt >=0.2.0.0 && <0.3
     , sandwich >=0.2 && <0.4
     , text >=2.0 && <2.2
     , unordered-containers >=0.2.10 && <0.3

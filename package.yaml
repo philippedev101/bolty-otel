@@ -5,9 +5,12 @@ description: |-
   OpenTelemetry instrumentation companion for the bolty Neo4j Bolt
   driver. Provides:
 
-  * A @BoltyInstrumentation@ handle that records OTLP-shaped histograms,
-    counters, and observable pool instruments through callbacks installed
-    on bolty's @Config@ and @PoolConfig@.
+  * A @BoltyInstrumentation@ handle that records 10 OTLP-shaped
+    histograms, counters (errors, notifications, pool events), and
+    observable pool instruments through callbacks installed on bolty's
+    @Config@, @PoolConfig@, and @RoutingPoolConfig@ (directly or via
+    composing @instrumentConfig@ / @instrumentPoolConfig@ /
+    @instrumentRoutingPoolConfig@ helpers).
 
   * Per-query @Client@ span tracing nested under the ambient trace
     context and backdated by bolty's measured round-trip time for accurate
@@ -79,30 +82,31 @@ library:
     - OpenTelemetry.Instrumentation.Bolty
     - OpenTelemetry.Instrumentation.Bolty.Internal
   dependencies:
-    - base16-bytestring    >= 1.0    && < 1.1
-    - bolty                >= 0.4.0.0 && < 0.5
-    - cryptohash-sha256    >= 0.11   && < 0.12
-    - exceptions           >= 0.10   && < 0.11
-    - hs-opentelemetry-api >= 1.0    && < 1.1
-    - unordered-containers >= 0.2.10 && < 0.3
+    - base16-bytestring    >= 1.0     && < 1.1
+    - bolty                >= 0.5.0.0 && < 0.6
+    - cryptohash-sha256    >= 0.11    && < 0.12
+    - exceptions           >= 0.10    && < 0.11
+    - hs-opentelemetry-api >= 1.0     && < 1.1
+    - packstream-bolt      >= 0.2.0.0 && < 0.3
+    - unordered-containers >= 0.2.10  && < 0.3
 
 tests:
   bolty-otel-test:
     source-dirs: test
     main: Main.hs
     dependencies:
-      - bolty                >= 0.4.0.0 && < 0.5
+      - bolty                >= 0.5.0.0 && < 0.6
       - bolty-otel
-      - bytestring           >= 0.11   && < 0.13
-      - data-default         >= 0.7    && < 0.9
-      - hs-opentelemetry-api >= 1.0    && < 1.1
-      - mtl                  >= 2.2    && < 2.4
-      - network              >= 3.1.2  && < 3.3
-      - packstream-bolt      >= 0.1.1.0 && < 0.2
-      - sandwich             >= 0.2    && < 0.4
-      - unordered-containers >= 0.2.10 && < 0.3
-      - validation-selective >= 0.2    && < 0.3
-      - vector               >= 0.13   && < 0.14
+      - bytestring           >= 0.11    && < 0.13
+      - data-default         >= 0.7     && < 0.9
+      - hs-opentelemetry-api >= 1.0     && < 1.1
+      - mtl                  >= 2.2     && < 2.4
+      - network              >= 3.1.2   && < 3.3
+      - packstream-bolt      >= 0.2.0.0 && < 0.3
+      - sandwich             >= 0.2     && < 0.4
+      - unordered-containers >= 0.2.10  && < 0.3
+      - validation-selective >= 0.2     && < 0.3
+      - vector               >= 0.13    && < 0.14
     ghc-options:
       - -threaded
       - -rtsopts
